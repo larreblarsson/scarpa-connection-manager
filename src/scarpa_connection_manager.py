@@ -8,6 +8,7 @@ import tempfile
 import re
 import gi
 import hashlib
+import base64
 import secrets
 import sys
 import webbrowser
@@ -29,6 +30,7 @@ import pexpect
 import socket
 import shlex
 import pty
+import atexit
 
 from datetime import datetime
 
@@ -510,26 +512,31 @@ def parse_putty_linux(directory_path):
 def is_safe_sandbox_path(filename, parent_dialog):
     # CHAMELEON: If installed via Debian (.deb) or run locally, bypass the sandbox rules entirely!
     if not IS_SNAP:
-        return True 
+        return True
+
+    if not filename:
+        return False
 
     # --- Standard Snap Sandbox Checks ---
     real_home = os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~'))
-    
-    # 1. Fully resolve symlinks for both the target path and the home directory
-    resolved_path = os.path.realpath(os.path.abspath(filename))
-    resolved_home = os.path.realpath(os.path.abspath(real_home))
-    
-    # 2. Check if the resolved path is inside the user's real home folder
-    if resolved_path.startswith(resolved_home):
-        return True
-        
-    # 3. Allow access to USB drives and external mounts (if using removable-media plug)
-    if resolved_path.startswith('/media/') or resolved_path.startswith('/mnt/') or resolved_path.startswith('/run/media/'):
-        return True
-        
+    snap_common = os.environ.get('SNAP_USER_COMMON')
+
+    allowed_roots = [real_home, '/media', '/mnt', '/run/media']
+    if snap_common:
+        allowed_roots.append(snap_common)
+
+    try:
+        resolved_path = os.path.realpath(filename)
+        for root in allowed_roots:
+            resolved_root = os.path.realpath(root)
+            if os.path.commonpath([resolved_root, resolved_path]) == resolved_root:
+                return True
+    except (ValueError, TypeError, OSError):
+        pass
+
     # If we get here, it's a restricted folder! Show the warning.
     warning = Gtk.MessageDialog(
-        transient_for=parent_dialog, 
+        transient_for=parent_dialog,
         modal=True,
         message_type=Gtk.MessageType.WARNING,
         buttons=Gtk.ButtonsType.OK,
@@ -538,7 +545,7 @@ def is_safe_sandbox_path(filename, parent_dialog):
     warning.format_secondary_markup(
         "You are running the Snap version of Scarpa Connection Manager.\n\n"
         "Due to strict security sandboxing, local file access is restricted "
-         f"to your home directory:\n<b>{real_home}</b>\n\n"
+        f"to your home directory:\n<b>{real_home}</b>\n\n"
         "If you need full local file-system access, we recommend installing the PPA version:\n\n"
         "<tt>sudo add-apt-repository ppa:larre-b-larsson/scarpa-connection-manager\n"
         "sudo apt update\n"
@@ -546,7 +553,7 @@ def is_safe_sandbox_path(filename, parent_dialog):
     )
     warning.run()
     warning.destroy()
-    
+
     return False
     
 # --- Passphrase Hashing Helper Functions ---
@@ -584,154 +591,145 @@ def load_settings():
 
 
 def save_settings(settings):
-    """Saves application settings to JSON."""
     try:
-        # Create a copy to handle salt conversion for saving
         settings_to_save = settings.copy()
         if "master_passphrase_salt" in settings_to_save and isinstance(settings_to_save["master_passphrase_salt"], bytes):
             settings_to_save["master_passphrase_salt"] = settings_to_save["master_passphrase_salt"].hex() # Convert salt to hex string for JSON
         
-        with open(SETTINGS_FILE, "w") as f:
+        fd = os.open(SETTINGS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(settings_to_save, f, indent=4)
+        os.chmod(SETTINGS_FILE, 0o600)
     except Exception as ex:
-        # Display a GTK error dialog here, as save_settings might be called from various places
-        # For now, print to stderr as GUI might not be ready
         print(f"Error: Could not save settings to {SETTINGS_FILE}: {ex}", file=sys.stderr)
 
+def _run_gpg_pipe(args, passphrase, stdin_bytes=None):
+    if not passphrase:
+        raise ValueError("Master passphrase cannot be empty.")
 
-def load_servers(passphrase): 
+    r_fd, w_fd = os.pipe()
+    try:
+        with os.fdopen(w_fd, "wb") as wf:
+            w_fd = -1  # Ownership transferred to wf
+            wf.write(passphrase.encode("utf-8"))
+
+        if IS_SNAP:
+            base_cmd = [
+                "gpg1", "--batch", "--yes",
+                "--passphrase-fd", str(r_fd),
+            ]
+        else:
+            base_cmd = [
+                "gpg", "--batch", "--yes",
+                "--no-tty", "--pinentry-mode", "loopback",
+                "--passphrase-fd", str(r_fd),
+            ]
+
+        return subprocess.run(
+            base_cmd + args,
+            input=stdin_bytes,
+            pass_fds=(r_fd,),
+            capture_output=True,
+            check=False,
+        )
+    finally:
+        if w_fd != -1:
+            os.close(w_fd)
+        os.close(r_fd)
+
+def _gpg_decrypt_json(enc_path, passphrase):
+    result = _run_gpg_pipe(["--decrypt", enc_path], passphrase)
+
+    if result.returncode != 0:
+        err_msg = result.stderr.decode("utf-8", errors="replace").strip()
+        out_msg = result.stdout.decode("utf-8", errors="replace")
+        err_lower = err_msg.lower()
+        if (
+            "bad passphrase" in err_lower
+            or "invalid passphrase" in err_lower
+            or "bad session key" in err_lower
+        ):
+            raise ValueError("Incorrect master passphrase.")
+        raise RuntimeError(
+            f"GPG decryption failed with exit code {result.returncode}.\n\n"
+            f"STDOUT:\n{out_msg}\n\n"
+            f"STDERR:\n{err_msg}"
+        )
+
+    return json.loads(result.stdout.decode("utf-8"))
+
+
+def _gpg_encrypt_json(data, out_path, passphrase):
+    """Encrypt JSON data in memory and atomically write ciphertext with 0600 permissions."""
+    payload = json.dumps(data, indent=4).encode("utf-8")
+    result = _run_gpg_pipe(
+        [
+            "--symmetric",
+            "--cipher-algo", "AES256",
+            "--s2k-mode", "3",
+            "--s2k-digest-algo", "SHA512",
+            "--s2k-count", "65011712",
+        ],
+        passphrase,
+        stdin_bytes=payload,
+    )
+
+    if result.returncode != 0:
+        err_msg = result.stderr.decode("utf-8", errors="replace").strip()
+        out_msg = result.stdout.decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"GPG encryption failed with exit code {result.returncode}.\n\n"
+            f"STDOUT:\n{out_msg}\n\n"
+            f"STDERR:\n{err_msg}"
+        )
+
+    target_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+
+    # mkstemp creates the file with 0o600 permissions in target_dir (never /tmp)
+    fd, tmp_path = tempfile.mkstemp(prefix=".scarpa_tmp_", dir=target_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(result.stdout)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if fd != -1:
+            os.close(fd)
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+def load_servers(passphrase):
     """
-    Decrypts ssh_servers.json.gpg and loads the server list from it.
+    Decrypts ssh_servers.json.gpg directly into memory and loads the server list.
     """
     enc_path = SERVER_FILE + ".gpg"
     if not os.path.exists(enc_path):
         return []
 
-    tf = None # Initialize tf to None
-    try:
-        # Create a temp file to decrypt into
-        tf = tempfile.NamedTemporaryFile("w", delete=False)
-        tf.close()
-        
-        # --- CHAMELEON GPG LOGIC ---
-        if IS_SNAP:
-            gpg_cmd = [
-                "gpg1", "--batch", "--yes",
-                "--passphrase", passphrase,
-                "--output", tf.name,
-                "--decrypt", enc_path
-            ]
-        else:
-            gpg_cmd = [
-                "gpg", "--batch", "--yes",
-                "--no-tty", "--pinentry-mode", "loopback",
-                "--passphrase", passphrase,
-                "--output", tf.name,
-                "--decrypt", enc_path
-            ]
+    data = _gpg_decrypt_json(enc_path, passphrase)
 
-        # Run GPG to decrypt the file
-        result = subprocess.run(
-            gpg_cmd,
-            check=False,
-            capture_output=True,
-            text=True
-        )
-        # ---------------------------
+    for s in data:
+        s.setdefault("folder", ROOT_FOLDER)
+        s.setdefault("auto_sequence", [])
+        s.setdefault("port_forwards", [])
 
-        if result.returncode != 0:
-            # Handle decryption failure specifically
-            if os.path.exists(tf.name): # Clean up temp file on GPG error
-                os.remove(tf.name)
-            
-            # Use a more specific error message for passphrase issues if stderr indicates it
-            err_msg = result.stderr.strip()
-            if "bad passphrase" in err_msg.lower() or "invalid passphrase" in err_msg.lower():
-                raise ValueError("Incorrect master passphrase.")
-            else:
-                raise RuntimeError(f"GPG decryption failed with exit code {result.returncode}.\n\n"
-                                   f"STDOUT:\n{result.stdout}\n\n"
-                                   f"STDERR:\n{err_msg}") 
+    return data
 
-        # Load the data from the decrypted temp file
-        with open(tf.name, "r") as f:
-            data = json.load(f)
-            # Ensure folder and auto_sequence defaults are set, as in your original load_servers
-            for s in data:
-                s.setdefault("folder", ROOT_FOLDER)
-                s.setdefault("auto_sequence", [])
-                s.setdefault("port_forwards", [])
-        
-        # Clean up the temp file
-        os.remove(tf.name)
-        
-        return data
 
-    except Exception as ex:
-        # Clean up the temp file if an error occurred before it was removed
-        if tf and os.path.exists(tf.name):
-            os.remove(tf.name)
-
-        # Re-raise the exception for ScarpaConnectionManager to handle with its _error method
-        raise ex
-
-def save_servers(servers, passphrase): # NOW REQUIRES PASSPHRASE
+def save_servers(servers, passphrase):
     """
-    Serialize servers to a temp JSON, then encrypt it symmetrically with GPG.
+    Encrypts servers in memory with GPG and atomically writes ssh_servers.json.gpg.
     """
-    tf = None # Initialize tf to None
-    try:
-        # 1) write JSON to a temp file
-        tf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".json")
-        json.dump(servers, tf, indent=4)
-        tf.flush()
-        tf.close()
+    enc_path = SERVER_FILE + ".gpg"
+    _gpg_encrypt_json(servers, enc_path, passphrase)
 
-        # 2) encrypt with GPG → ssh_servers.json.gpg
-        enc_path = SERVER_FILE + ".gpg"
-        
-        # --- CHAMELEON GPG LOGIC ---
-        if IS_SNAP:
-            gpg_cmd = [
-                "gpg1", "--batch", "--yes",
-                "--symmetric", "--cipher-algo", "AES256",
-                "--passphrase", passphrase,
-                "-o", enc_path,
-                tf.name
-            ]
-        else:
-            gpg_cmd = [
-                "gpg", "--batch", "--yes",
-                "--no-tty", "--pinentry-mode", "loopback",
-                "--symmetric", "--cipher-algo", "AES256",
-                "--passphrase", passphrase,
-                "-o", enc_path,
-                tf.name
-            ]
-
-        result = subprocess.run(
-            gpg_cmd,
-            check=False,
-            capture_output=True,
-            text=True
-        )
-        # ---------------------------
-
-        # 3) clean up temp and any old plaintext
-        os.remove(tf.name)
-        if os.path.exists(SERVER_FILE): # Remove old plaintext file if it exists
-            os.remove(SERVER_FILE)
-
-        if result.returncode != 0:
-            raise RuntimeError(f"GPG encryption failed with exit code {result.returncode}.\n\n"
-                               f"STDOUT:\n{result.stdout}\n\n"
-                               f"STDERR:\n{result.stderr.strip()}") # Strip whitespace from stderr
-
-    except Exception as ex:
-        if tf and os.path.exists(tf.name): # Clean up temp file on GPG error
-            os.remove(tf.name)
-        # Re-raise the exception for ScarpaConnectionManager to handle with its _error method
-        raise ex
+    # Clean up any legacy plaintext file if it exists
+    if os.path.exists(SERVER_FILE):
+        os.remove(SERVER_FILE)
 
 def browse_key(parent_dialog, key_entry):
     # 1. Create the FileChooser dialog
@@ -773,6 +771,52 @@ def center(window):
     if window:
         window.show_all()
         window.set_position(Gtk.WindowPosition.CENTER)
+
+_ACTIVE_SFTP_TEMP_DIRS = set()
+
+def _cleanup_sftp_temp_dirs():
+    """Ensure all SFTP temporary session directories are removed on app exit."""
+    for path in list(_ACTIVE_SFTP_TEMP_DIRS):
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+        finally:
+            _ACTIVE_SFTP_TEMP_DIRS.discard(path)
+
+
+atexit.register(_cleanup_sftp_temp_dirs)
+
+
+def _is_path_within(base_dir, target_path):
+    """Return True iff target_path resolves strictly inside (or equal to) base_dir."""
+    try:
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(target_path)
+        return os.path.commonpath([base_real, target_real]) == base_real
+    except (ValueError, OSError):
+        return False
+
+
+def _resolve_child_path(base_dir, child_name):
+    """
+    Safely join a single filename onto base_dir, blocking path separators
+    and '..' traversal via os.path.commonpath.
+    """
+    if (
+        not child_name
+        or child_name in (".", "..")
+        or "/" in child_name
+        or "\\" in child_name
+        or os.path.basename(child_name) != child_name
+    ):
+        raise ValueError(f"Unsafe filename blocked: {child_name!r}")
+
+    base_real = os.path.realpath(base_dir)
+    candidate = os.path.realpath(os.path.join(base_real, child_name))
+    if os.path.commonpath([base_real, candidate]) != base_real or candidate == base_real:
+        raise ValueError(f"Path traversal blocked: {child_name!r}")
+
+    return candidate
 
 class SFTPWindow(Gtk.Window):
     def __init__(self, parent_win, host, port, username, password=None, private_key=None):
@@ -1575,23 +1619,26 @@ class SFTPWindow(Gtk.Window):
         renderer.set_property("editable", False)
 
     def on_filename_cell_edited(self, renderer, path_str, new_text, treeview, is_local):
-        renderer.set_property("editable", False) 
-        if not new_text or new_text.strip() == "": return
+        renderer.set_property("editable", False)
+        if not new_text or new_text.strip() == "":
+            return
+        if new_text in (".", "..") or "/" in new_text or "\\" in new_text:
+            self.show_error_dialog("Invalid Name", "Filenames cannot contain path separators or be '.' / '..'.")
+            return
 
         model = treeview.get_model()
         path = Gtk.TreePath.new_from_string(path_str)
         iter_ = model.get_iter(path)
         old_name = model.get_value(iter_, 1)
 
-        if old_name == ".." or new_text == old_name: return
+        if old_name == ".." or new_text == old_name:
+            return
 
         base_dir = self.current_local_dir if is_local else self.current_remote_dir
         old_path = os.path.join(base_dir, old_name)
-        new_path = os.path.join(base_dir, new_text)
 
         if not is_local:
             old_path = old_path.replace('\\', '/')
-            new_path = new_path.replace('\\', '/')
 
         pane = "local" if is_local else "remote"
         self._execute_rename(pane, old_path, new_text)
@@ -1666,11 +1713,10 @@ class SFTPWindow(Gtk.Window):
 
     # --- LOCAL LOGIC ---
     def load_local_directory(self, path):
-        abs_path = os.path.abspath(path)
+        abs_path = os.path.realpath(path)
         if os.environ.get('SNAP'):
-            real_home = os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~'))
-            # Prevent navigating "above" the home directory
-            if not abs_path.startswith(real_home):
+            real_home = os.path.realpath(os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~')))
+            if not _is_path_within(real_home, abs_path):
                 dialog = Gtk.MessageDialog(
                     transient_for=self,
                     flags=0,
@@ -1689,9 +1735,8 @@ class SFTPWindow(Gtk.Window):
                 )
                 dialog.run()
                 dialog.destroy()
-                return # Block the navigation and stay in the current directory
+                return
 
-        # 1. Clean up existing monitor before changing folders
         if self.local_monitor:
             self.local_monitor.cancel()
             self.local_monitor = None
@@ -1699,22 +1744,19 @@ class SFTPWindow(Gtk.Window):
         self.local_liststore.clear()
         try:
             entries = []
-            
-            # --- NEW FIX: Hide the ".." (Up) folder if we are at the sandbox root limit ---
+
             is_at_sandbox_root = False
             if os.environ.get('SNAP'):
-                real_home = os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~'))
+                real_home = os.path.realpath(os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~')))
                 if abs_path == real_home:
                     is_at_sandbox_root = True
 
-            # Only add the ".." folder if we are not at the very top of the system OR sandbox
-            if os.path.dirname(abs_path) != abs_path and not is_at_sandbox_root: 
+            if os.path.dirname(abs_path) != abs_path and not is_at_sandbox_root:
                 entries.append({'pixbuf': self.transparent_pixbuf, 'name': '..', 'size': '', 'is_dir': True, 'mtime': '', 'raw_size': -1.0, 'raw_time': 0.0, 'sort_key': '0_..'})
 
             for filename in os.listdir(abs_path):
                 full_path = os.path.join(abs_path, filename)
-                
-                # --- PREVIOUS FIX: Safely check file stats and catch Permission/Symlink Errors ---
+
                 is_dir = False
                 raw_size, raw_time = 0.0, 0.0
                 try:
@@ -1722,34 +1764,31 @@ class SFTPWindow(Gtk.Window):
                     is_dir = stat.S_ISDIR(st.st_mode)
                     raw_size, raw_time = float(st.st_size or 0), float(st.st_mtime or 0)
                 except OSError:
-                    is_dir = True 
-                
+                    is_dir = True
+
                 category = self.get_sort_category(filename, is_dir)
                 pixbuf = self.get_icon_pixbuf(filename, is_dir)
-                
+
                 entries.append({
-                    'pixbuf': pixbuf, 'name': filename, 
-                    'size': self.format_size(raw_size) if not is_dir else "", 'is_dir': is_dir, 
+                    'pixbuf': pixbuf, 'name': filename,
+                    'size': self.format_size(raw_size) if not is_dir else "", 'is_dir': is_dir,
                     'mtime': self.format_time(raw_time), 'raw_size': raw_size, 'raw_time': raw_time,
                     'sort_key': f"{category}_{filename.lower()}"
                 })
-                
+
             entries.sort(key=lambda x: x['sort_key'])
             for e in entries:
                 self.local_liststore.append([e['pixbuf'], e['name'], e['size'], e['is_dir'], e['mtime'], e['raw_size'], e['raw_time'], e['sort_key']])
-                
+
             self.current_local_dir = abs_path
-            
-            # --- UPDATED: Pass 'local' as the 4th argument ---
             self.update_breadcrumbs(self.local_breadcrumb_box, abs_path, self.load_local_directory, 'local')
 
-            # 2. Setup the new File Monitor for the current directory
             gfile = Gio.File.new_for_path(abs_path)
             self.local_monitor = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
             self.local_monitor.connect("changed", self._on_local_file_changed)
 
         except Exception as e:
-            self.set_status(f"Error loading local: {str(e)}")
+            self.set_status(f"Error loading local: {str(e)}")  
 
     def _on_local_file_changed(self, monitor, file, other_file, event_type):
         # We only trigger a refresh if a file is Created, Deleted, Renamed, or Moved
@@ -1796,23 +1835,116 @@ class SFTPWindow(Gtk.Window):
             filepath = os.path.join(self.current_local_dir, filename)
             self._open_system_file(filepath, filename)
 
-    # --- REMOTE LOGIC ---
+    def _load_private_key(self, key_path, passphrase=None):
+        """Load Ed25519, ECDSA, or RSA private keys cleanly across Paramiko 2.x/3.x."""
+        expanded_path = os.path.expanduser(key_path)
+        if not os.path.isfile(expanded_path):
+            raise FileNotFoundError(f"Private key file not found: {expanded_path}")
+
+        key_classes = [
+            cls for cls in (
+                getattr(paramiko, "Ed25519Key", None),
+                getattr(paramiko, "ECDSAKey", None),
+                getattr(paramiko, "RSAKey", None),
+            )
+            if cls is not None
+        ]
+
+        last_err = None
+        for key_cls in key_classes:
+            try:
+                return key_cls.from_private_key_file(expanded_path, password=passphrase)
+            except paramiko.PasswordRequiredException:
+                raise RuntimeError("Private key is encrypted and requires a passphrase.")
+            except paramiko.SSHException as exc:
+                last_err = exc
+
+        raise RuntimeError(f"Unsupported or invalid private key format: {last_err}")
+
+    def _verify_remote_host_key(self, transport):
+        """
+        Enforce Trust-On-First-Use (accept-new) against Scarpa's known_hosts file,
+        blocking and warning immediately on host key mismatches.
+        """
+        remote_key = transport.get_remote_server_key()
+        key_type = remote_key.get_name()
+        fingerprint = f"SHA256:{base64.b64encode(hashlib.sha256(remote_key.asbytes()).digest()).decode('ascii').rstrip('=')}"
+
+        data_dir = get_user_data_dir()
+        os.makedirs(data_dir, mode=0o700, exist_ok=True)
+        safe_known_hosts = os.path.join(data_dir, "known_hosts")
+
+        host_keys = paramiko.HostKeys()
+        if os.path.exists(safe_known_hosts):
+            host_keys.load(safe_known_hosts)
+
+        host_entry = f"[{self.host}]:{self.port}" if int(self.port) != 22 else self.host
+        known_for_host = host_keys.lookup(host_entry)
+
+        if known_for_host is not None:
+            if key_type in known_for_host:
+                if known_for_host[key_type] != remote_key:
+                    raise RuntimeError(
+                        f"REMOTE HOST IDENTIFICATION HAS CHANGED for {host_entry}!\n\n"
+                        f"Key type: {key_type}\n"
+                        f"Received fingerprint: {fingerprint}\n\n"
+                        "Connection aborted to protect against a Man-in-the-Middle attack."
+                    )
+                return  # Verified match
+
+        # First connection (accept-new) or new key algorithm for this host: record it with 0o600 permissions
+        host_keys.add(host_entry, key_type, remote_key)
+        host_keys.save(safe_known_hosts)
+        os.chmod(safe_known_hosts, 0o600)
+
     def connect_to_server(self):
         self.set_status("Connecting...")
-        try:
-            self.transport = paramiko.Transport((self.host, self.port))
-            if self.private_key and os.path.exists(self.private_key):
-                key = paramiko.RSAKey.from_private_key_file(self.private_key)
-                self.transport.connect(username=self.username, pkey=key)
-            else:
-                self.transport.connect(username=self.username, password=self.password)
-            self.sftp = paramiko.SFTPClient.from_transport(self.transport)
-            self.current_remote_dir = self.sftp.normalize('.')
-            self.load_remote_directory(self.current_remote_dir)
-        except Exception as e:
-            self.set_status(f"Connection failed: {str(e)}")
 
-    # --- REMOTE LOGIC ---
+        def _connect_worker():
+            transport = None
+            try:
+                transport = paramiko.Transport((self.host, int(self.port)))
+                transport.start_client(timeout=15)
+
+                # Verify server host key BEFORE sending any password or private key signature
+                self._verify_remote_host_key(transport)
+
+                if self.private_key:
+                    pkey = self._load_private_key(self.private_key)
+                    transport.auth_publickey(self.username, pkey)
+                else:
+                    transport.auth_password(self.username, self.password or "")
+
+                sftp = paramiko.SFTPClient.from_transport(transport)
+                initial_dir = sftp.normalize(".")
+
+                def _on_connected():
+                    self.transport = transport
+                    self.sftp = sftp
+                    self.current_remote_dir = initial_dir
+                    self.load_remote_directory(self.current_remote_dir)
+                    return False
+
+                GLib.idle_add(_on_connected)
+
+            except Exception as exc:
+                if transport:
+                    try:
+                        transport.close()
+                    except Exception:
+                        pass
+                err_msg = str(exc)
+
+                def _on_connect_error():
+                    self.set_status(f"Connection failed: {err_msg}")
+                    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in err_msg:
+                        self.show_error_dialog("Host Key Verification Failed", err_msg)
+                    return False
+
+                GLib.idle_add(_on_connect_error)
+
+        threading.Thread(target=_connect_worker, daemon=True).start()
+
     def load_remote_directory(self, path):
         if not self.sftp: return
         self.set_status(f"Loading remote {path}...")
@@ -1863,39 +1995,42 @@ class SFTPWindow(Gtk.Window):
     def _open_remote_file_in_temp(self, remote_filepath, filename):
         if not self.temp_dir:
             if os.environ.get('SNAP'):
-                # THE SNAP FIX: Use the app's dedicated Snap Common directory!
-                # Snaps cannot write to hidden folders in ~/, but they CAN write here.
                 snap_common = os.environ.get('SNAP_USER_COMMON', os.path.expanduser('~'))
                 base_temp_dir = os.path.join(snap_common, 'sftp_temp')
-                os.makedirs(base_temp_dir, exist_ok=True)
-                
+                os.makedirs(base_temp_dir, mode=0o700, exist_ok=True)
+                os.chmod(base_temp_dir, 0o700)
+
                 self.temp_dir = tempfile.mkdtemp(prefix="session_", dir=base_temp_dir)
             else:
                 self.temp_dir = tempfile.mkdtemp(prefix="scarpa_sftp_")
-            
-            # Start monitoring the temp directory for ANY file changes!
+
+            os.chmod(self.temp_dir, 0o700)
+            _ACTIVE_SFTP_TEMP_DIRS.add(self.temp_dir)
+
             gfile = Gio.File.new_for_path(self.temp_dir)
             self.temp_dir_monitor = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
             self.temp_dir_monitor.connect("changed", self._on_temp_dir_changed)
 
-        local_temp_path = os.path.join(self.temp_dir, filename)
-        
-        # Register the file in our map so the monitor knows where it belongs on the server
-        self.temp_file_map[filename] = remote_filepath
+        try:
+            local_temp_path = _resolve_child_path(self.temp_dir, filename)
+        except ValueError as e:
+            self.show_error_dialog("Invalid Filename", str(e))
+            return
 
+        self.temp_file_map[filename] = remote_filepath
         self.set_status(f"Downloading '{filename}' to temporary folder...")
 
         def _download_and_open():
             try:
                 self.sftp.get(remote_filepath, local_temp_path)
+                os.chmod(local_temp_path, 0o600)
                 GLib.idle_add(self._open_system_file, local_temp_path, filename)
                 GLib.idle_add(self.set_status, f"Opened '{filename}' (Auto-Sync Enabled)")
             except Exception as e:
                 GLib.idle_add(self.show_error_dialog, "Download Failed", str(e))
                 GLib.idle_add(self.set_status, "Failed to download temporary file.")
 
-        thread = threading.Thread(target=_download_and_open)
-        thread.daemon = True
+        thread = threading.Thread(target=_download_and_open, daemon=True)
         thread.start()
 
     def _on_temp_dir_changed(self, monitor, file, other_file, event_type):
@@ -2340,6 +2475,9 @@ class SFTPWindow(Gtk.Window):
         dialog.destroy()
         
         if response == Gtk.ResponseType.OK and new_name and new_name != old_name:
+            if new_name in (".", "..") or "/" in new_name or "\\" in new_name:
+                self.show_error_dialog("Invalid Name", "Filenames cannot contain path separators or be '.' / '..'.")
+                return None
             return new_name
         return None
 
@@ -2347,18 +2485,18 @@ class SFTPWindow(Gtk.Window):
         # Safely deletes the destination before an "Overwrite" to prevent merge conflicts
         try:
             if pane == "local":
-                if os.path.isdir(path): shutil.rmtree(path)
-                else: os.remove(path)
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
             elif pane == "remote" and self.sftp:
                 remote_stat = self.sftp.stat(path)
                 if stat.S_ISDIR(remote_stat.st_mode):
-                    chan = self.transport.open_session()
-                    chan.exec_command(f'rm -rf "{path}"')
-                    chan.recv_exit_status()
+                    self._exec_remote_cmd(f"rm -rf -- {shlex.quote(path)}")
                 else:
                     self.sftp.remove(path)
         except Exception:
-            pass # Ignore if it doesn't exist
+            pass  # Ignore if it doesn't exist
 
     def start_transfer_thread(self, src_pane, src_paths, dst_pane, dst_dir, action, resume=False):
         if self.transfer_active or self.search_active:
@@ -2497,21 +2635,26 @@ class SFTPWindow(Gtk.Window):
             else: self._put_file(l_path, r_path, resume)
 
     def _download_dir(self, remote_dir, local_dir, resume):
-        if self._cancel_transfer: raise Exception("TRANSFER_CANCELLED_BY_USER")
+        if self._cancel_transfer:
+            raise Exception("TRANSFER_CANCELLED_BY_USER")
         os.makedirs(local_dir, exist_ok=True)
         for item in self.sftp.listdir_attr(remote_dir):
-            if self._cancel_transfer: raise Exception("TRANSFER_CANCELLED_BY_USER")
+            if self._cancel_transfer:
+                raise Exception("TRANSFER_CANCELLED_BY_USER")
+            l_path = _resolve_child_path(local_dir, item.filename)
             r_path = f"{remote_dir}/{item.filename}"
-            l_path = os.path.join(local_dir, item.filename)
-            if stat.S_ISDIR(item.st_mode): self._download_dir(r_path, l_path, resume)
-            else: self._get_file(r_path, l_path, resume)
+            if stat.S_ISDIR(item.st_mode):
+                self._download_dir(r_path, l_path, resume)
+            else:
+                self._get_file(r_path, l_path, resume)
 
     def _transfer_worker(self, src_pane, transfer_tasks, dst_pane, action, resume):
         try:
             total = len(transfer_tasks)
             for idx, (src_path, dst_path, do_overwrite) in enumerate(transfer_tasks):
-                if self._cancel_transfer: raise Exception("TRANSFER_CANCELLED_BY_USER")
-                
+                if self._cancel_transfer:
+                    raise Exception("TRANSFER_CANCELLED_BY_USER")
+
                 filename = os.path.basename(src_path)
                 GLib.idle_add(self.set_status, f"Processing {idx+1}/{total}: {filename}...")
 
@@ -2522,33 +2665,35 @@ class SFTPWindow(Gtk.Window):
                 if src_pane == "local" and dst_pane == "remote":
                     if os.path.isdir(src_path):
                         self._upload_dir(src_path, dst_path, resume)
-                        if action in ['move', 'cut']: shutil.rmtree(src_path)
+                        if action in ['move', 'cut']:
+                            shutil.rmtree(src_path)
                     else:
                         self._put_file(src_path, dst_path, resume)
-                        if action in ['move', 'cut']: os.remove(src_path)
+                        if action in ['move', 'cut']:
+                            os.remove(src_path)
 
                 elif src_pane == "remote" and dst_pane == "local":
                     remote_stat = self.sftp.stat(src_path)
                     if stat.S_ISDIR(remote_stat.st_mode):
                         self._download_dir(src_path, dst_path, resume)
                         if action in ['move', 'cut']:
-                            chan = self.transport.open_session()
-                            chan.exec_command(f'rm -rf "{src_path}"')
-                            chan.recv_exit_status()
+                            self._exec_remote_cmd(f"rm -rf -- {shlex.quote(src_path)}")
                     else:
                         self._get_file(src_path, dst_path, resume)
-                        if action in ['move', 'cut']: self.sftp.remove(src_path)
+                        if action in ['move', 'cut']:
+                            self.sftp.remove(src_path)
 
                 elif src_pane == "local" and dst_pane == "local":
                     if action == 'copy':
                         shutil.copytree(src_path, dst_path) if os.path.isdir(src_path) else shutil.copy2(src_path, dst_path)
-                    elif action in ['move', 'cut']: shutil.move(src_path, dst_path)
+                    elif action in ['move', 'cut']:
+                        shutil.move(src_path, dst_path)
 
                 elif src_pane == "remote" and dst_pane == "remote":
-                    chan = self.transport.open_session()
-                    cmd = f'cp -r "{src_path}" "{dst_path}"' if action == 'copy' else f'mv "{src_path}" "{dst_path}"'
-                    chan.exec_command(cmd)
-                    chan.recv_exit_status()
+                    q_src = shlex.quote(src_path)
+                    q_dst = shlex.quote(dst_path)
+                    cmd = f"cp -r -- {q_src} {q_dst}" if action == 'copy' else f"mv -- {q_src} {q_dst}"
+                    self._exec_remote_cmd(cmd)
 
             if action in ['cut', 'move']:
                 self.clipboard_files, self.clipboard_action = [], None
@@ -2624,57 +2769,71 @@ class SFTPWindow(Gtk.Window):
             for path in paths:
                 if pane == "local":
                     if permanent:
-                        if os.path.isdir(path): shutil.rmtree(path)
-                        else: os.remove(path)
+                        if os.path.isdir(path):
+                            shutil.rmtree(path)
+                        else:
+                            os.remove(path)
                     else:
                         file_to_trash = Gio.File.new_for_path(path)
                         file_to_trash.trash(None)
                 elif pane == "remote":
                     remote_stat = self.sftp.stat(path)
                     if stat.S_ISDIR(remote_stat.st_mode):
-                        chan = self.transport.open_session()
-                        chan.exec_command(f'rm -rf "{path}"')
-                        chan.recv_exit_status()
+                        self._exec_remote_cmd(f"rm -rf -- {shlex.quote(path)}")
                     else:
                         self.sftp.remove(path)
-                        
+
             GLib.idle_add(self.load_local_directory, self.current_local_dir)
             GLib.idle_add(self.load_remote_directory, self.current_remote_dir)
-            
+
             action_done = "permanently deleted" if permanent or pane == "remote" else "moved to Trash"
             GLib.idle_add(self.set_status, f"Successfully {action_done} {len(paths)} item(s).")
-            
+
         except Exception as e:
             GLib.idle_add(self.set_status, f"Delete failed: {str(e)}")
+            
+    def _exec_remote_cmd(self, cmd):
+        """Executes a remote shell command over the active transport and checks its exit status."""
+        chan = self.transport.open_session()
+        try:
+            chan.exec_command(cmd)
+            exit_status = chan.recv_exit_status()
+            if exit_status != 0:
+                stderr = chan.recv_stderr(1024).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Remote command failed ({exit_status}): {stderr or cmd}")
+        finally:
+            chan.close()
 
     def set_status(self, message):
         self.statusbar.push(self.context_id, message)
 
     def on_close(self, widget):
-        # Clean up local directory monitor
         if self.local_monitor:
             self.local_monitor.cancel()
             self.local_monitor = None
         if self._local_refresh_timeout_id:
             GLib.source_remove(self._local_refresh_timeout_id)
 
-        # --- CLEANUP AUTO-SYNC ---
         if self.temp_dir_monitor:
             self.temp_dir_monitor.cancel()
             self.temp_dir_monitor = None
-            
+
         for timer_id in self.temp_upload_timers.values():
             GLib.source_remove(timer_id)
-            
-        if self.temp_dir and os.path.exists(self.temp_dir):
-            try:
-                shutil.rmtree(self.temp_dir)
-            except Exception:
-                pass
+        self.temp_upload_timers.clear()
 
-        # Close connections
-        if self.sftp: self.sftp.close()
-        if self.transport: self.transport.close()
+        if self.temp_dir:
+            try:
+                if os.path.exists(self.temp_dir):
+                    shutil.rmtree(self.temp_dir, ignore_errors=True)
+            finally:
+                _ACTIVE_SFTP_TEMP_DIRS.discard(self.temp_dir)
+                self.temp_dir = None
+
+        if self.sftp:
+            self.sftp.close()
+        if self.transport:
+            self.transport.close()
 
 if HAS_SECRET:
     SECRET_SCHEMA = Secret.Schema.new("org.scarpa.ConnectionManager",
@@ -2862,7 +3021,7 @@ class PassphraseInputDialog(Gtk.Dialog):
     def show_retry_error(self):
         """Shows the retry error message."""
         self.lbl_retry_msg.show()
- 
+  
 # ── Helper: Required Placeholder for VTE ────────────────────────────────────
 # This function is strictly required by Vte.Terminal.spawn_async (Argument 9).
 # Even though we don't use the result here, the app will crash if this is missing.
@@ -2923,34 +3082,24 @@ class ScarpaConnectionManager(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
-        # Show disclaimer first thing in startup
         self._show_disclaimer_if_needed()
         
-        # --- NEW PASSPHRASE MANAGEMENT AT STARTUP ---
-        # First, ensure that the application's data directory exists
-        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        os.makedirs(APP_DATA_DIR, mode=0o700, exist_ok=True)
+        os.chmod(APP_DATA_DIR, 0o700)
 
-        # Pass None as parent for early dialogs since self.win doesn't exist yet
-        # These dialogs will appear as top-level windows.
-        
-        # Check if master passphrase is set in settings
         if not self.settings.get("master_passphrase_hash") or \
            not self.settings.get("master_passphrase_salt"):
             # First run or passphrase not set: prompt user to set it
             self.log("First launch detected or master passphrase not set. Please set a new passphrase.")
             self.set_master_passphrase()
         else:
-            # Passphrase already set: prompt user to enter it
             self.log("Master passphrase detected. Please enter it to unlock server data.")
             self.verify_master_passphrase()
 
-        # If we failed to get/verify passphrase, self.master_passphrase will be None.
-        # In that case, we should not proceed with UI activation or server loading.
         if not self.master_passphrase:
             self.quit() # Exit application if passphrase cannot be set/verified
             return
 
-        # Now that we have the master_passphrase, attempt to load the servers
         try:
             self.servers = load_servers(self.master_passphrase)
             self.log("Server data loaded successfully.")
@@ -2981,25 +3130,21 @@ class ScarpaConnectionManager(Gtk.Application):
             "You will need to enter these details manually into your server configurations after the import completes."
         )
 
-        # Create the acknowledgment checkbox
         check_box = Gtk.CheckButton(label="I understand, do not show this message again.")
         check_box.set_margin_top(10)
         
-        # Add the checkbox to the dialog's message area
         box = dialog.get_message_area()
         box.pack_start(check_box, False, False, 0)
         dialog.show_all()
 
         response = dialog.run()
         
-        # If they clicked OK and checked the box, save it to the settings file!
         if response == Gtk.ResponseType.OK and check_box.get_active():
             self.settings["securecrt_warning_acknowledged"] = True
             save_settings(self.settings)
 
         dialog.destroy()
         
-        # Return True if they clicked OK to proceed, False if they clicked Cancel
         return response == Gtk.ResponseType.OK
 
     def _show_disclaimer_if_needed(self):
@@ -4292,7 +4437,7 @@ class ScarpaConnectionManager(Gtk.Application):
                     
         dialog.destroy()
 
-    # ─── IMPORT BACKENDS ───────────────────────────────────────────────────
+# ─── IMPORT BACKENDS ───────────────────────────────────────────────────
     def process_scarpa_import(self, filename):
         """Handles native SCARPA JSON/GPG files with Interactive Auto-Renaming"""
         try:
@@ -4300,36 +4445,13 @@ class ScarpaConnectionManager(Gtk.Application):
             payload = None
 
             if is_encrypted:
-                tf = tempfile.NamedTemporaryFile("w", delete=False)
-                tf.close()
-                
-                if IS_SNAP:
-                    gpg_cmd = [
-                        "gpg1", "--batch", "--yes", 
-                        "--passphrase", self.master_passphrase, 
-                        "--output", tf.name, "--decrypt", filename
-                    ]
-                else:
-                    gpg_cmd = [
-                        "gpg", "--batch", "--yes", 
-                        "--no-tty", "--pinentry-mode", "loopback", 
-                        "--passphrase", self.master_passphrase, 
-                        "--output", tf.name, "--decrypt", filename
-                    ]
-
-                result = subprocess.run(gpg_cmd, check=False, capture_output=True, text=True)
-                
-                if result.returncode != 0:
-                    if os.path.exists(tf.name): os.remove(tf.name)
-                    self._error(f"GPG decryption failed during import: {result.stderr.strip()}")
+                try:
+                    payload = _gpg_decrypt_json(filename, self.master_passphrase)
+                except (ValueError, RuntimeError) as e:
+                    self._error(f"GPG decryption failed during import:\n{e}")
                     return
-
-                with open(tf.name, "r") as f:
-                    payload = json.load(f)
-                
-                os.remove(tf.name)
             else:
-                with open(filename, "r") as f:
+                with open(filename, "r", encoding="utf-8") as f:
                     payload = json.load(f)
 
             if isinstance(payload, dict):
@@ -4865,7 +4987,7 @@ class ScarpaConnectionManager(Gtk.Application):
         dialog.destroy()
         return response == Gtk.ResponseType.YES
 
-    # ── File Menu: Export Servers ───────────────────────────────────────
+# ── File Menu: Export Servers ───────────────────────────────────────
     def on_export(self, action, param):
         # Pass self.win as parent for dialogs called from UI actions
         dlg = Gtk.FileChooserDialog(
@@ -4939,45 +5061,14 @@ class ScarpaConnectionManager(Gtk.Application):
                 }
     
                 if is_encrypted:
-                    # Write to a temporary file and encrypt it
-                    tf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".json")
-                    json.dump(export_data, tf, indent=4)
-                    tf.flush()
-                    tf.close()
-                    
-                    # --- CHAMELEON GPG LOGIC ---
-                    if IS_SNAP:
-                        gpg_cmd = [
-                            "gpg1", "--batch", "--yes",
-                            "--symmetric", "--cipher-algo", "AES256",
-                            "--passphrase", self.master_passphrase, 
-                            "-o", filename, tf.name
-                        ]
-                    else:
-                        gpg_cmd = [
-                            "gpg", "--batch", "--yes",
-                            "--no-tty", "--pinentry-mode", "loopback", 
-                            "--symmetric", "--cipher-algo", "AES256",
-                            "--passphrase", self.master_passphrase, 
-                            "-o", filename, tf.name
-                        ]
-
-                    result = subprocess.run(
-                        gpg_cmd,
-                        check=False,
-                        capture_output=True,
-                        text=True
-                    )
-                    # ---------------------------
- 
-                    os.remove(tf.name) # Clean up temp file
-                    
-                    if result.returncode != 0:
-                        raise RuntimeError(f"GPG encryption failed during export: {result.stderr.strip()}")
+                    # Encrypt in memory via GPG pipe and write atomically with 0600 permissions
+                    _gpg_encrypt_json(export_data, filename, self.master_passphrase)
                 else:
-                    # Write to a regular JSON file
-                    with open(filename, "w") as f:
+                    # Write to a regular JSON file locked down to owner-only (0600)
+                    fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
                         json.dump(export_data, f, indent=4)
+                    os.chmod(filename, 0o600)
     
                 self.log(
                     f"Exported {len(self.servers)} servers "
@@ -5119,114 +5210,67 @@ class ScarpaConnectionManager(Gtk.Application):
         # 0) Ensure we have servers in memory and a verified session passphrase
         if not getattr(self, "master_passphrase", None):
             return self._error("No active passphrase in session. Restart the app and unlock first.")
-    
+
         # 1) Confirm current passphrase
         dlg = PassphraseInputDialog(self.win, "Change Passphrase", "Enter current passphrase:")
         if dlg.run() != Gtk.ResponseType.OK:
             dlg.destroy(); return
         current_pass, _, _ = dlg.get_passphrases()
         dlg.destroy()
-    
+
         stored_hash = self.settings.get("master_passphrase_hash")
         stored_salt_hex = self.settings.get("master_passphrase_salt")
         if not stored_hash or not stored_salt_hex:
             return self._error("Settings are missing passphrase hash/salt.")
-    
+
         try:
             stored_salt = bytes.fromhex(stored_salt_hex)
         except ValueError:
             return self._error("Invalid salt format in settings. Cannot proceed.")
-    
+
         if hash_passphrase(current_pass, stored_salt) != stored_hash:
             return self._error("Current passphrase is incorrect.")
-    
+
         # 2) Prompt for new passphrase + confirm
         dlg2 = PassphraseInputDialog(self.win, "Change Passphrase", "Enter new passphrase:", confirm_text="Confirm new passphrase:")
         if dlg2.run() != Gtk.ResponseType.OK:
             dlg2.destroy(); return
         new_pass, new_confirm, _ = dlg2.get_passphrases()
         dlg2.destroy()
-    
+
         if not new_pass:
             return self._error("New passphrase cannot be empty.")
         if new_pass != new_confirm:
             return self._error("New passphrases do not match.")
         if new_pass == current_pass:
             return self._error("New passphrase is identical to the current passphrase.")
-    
-        # 3) Re-encrypt to a temporary .gpg file using the new passphrase
+
+        # 3) Re-encrypt in memory via GPG pipe and atomically replace ssh_servers.json.gpg
         enc_path = SERVER_FILE + ".gpg"
-        enc_tmp  = enc_path + ".new"
-        enc_bak  = enc_path + ".bak"
-    
-        tf = None
+        vault_updated = False
         try:
-            # Write current in-memory servers to a temp JSON
-            tf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".json")
-            json.dump(self.servers, tf, indent=4)
-            tf.flush(); tf.close()
-    
-            # --- CHAMELEON GPG LOGIC ---
-            if IS_SNAP:
-                gpg_cmd = [
-                    "gpg1", "--batch", "--yes",
-                    "--symmetric", "--cipher-algo", "AES256",
-                    "--passphrase", new_pass,
-                    "-o", enc_tmp, tf.name
-                ]
-            else:
-                gpg_cmd = [
-                    "gpg", "--batch", "--yes",
-                    "--no-tty", "--pinentry-mode", "loopback",
-                    "--symmetric", "--cipher-algo", "AES256",
-                    "--passphrase", new_pass,
-                    "-o", enc_tmp, tf.name
-                ]
+            _gpg_encrypt_json(self.servers, enc_path, new_pass)
+            vault_updated = True
 
-            result = subprocess.run(
-                gpg_cmd,
-                check=False, capture_output=True, text=True
-            )
-            # ---------------------------
-
-            os.remove(tf.name); tf = None
-    
-            if result.returncode != 0:
-                # Do not touch existing enc file or settings
-                return self._error(f"GPG encryption failed:\n{result.stderr.strip()}")
-    
-            # 4) Atomic swap with backup
-            if os.path.exists(enc_bak):
-                os.remove(enc_bak)
-            if os.path.exists(enc_path):
-                os.rename(enc_path, enc_bak)
-            os.rename(enc_tmp, enc_path)
-            if os.path.exists(enc_bak):
-                os.remove(enc_bak)
-    
-            # 5) Update settings (new salt+hash) and session passphrase
+            # 4) Update settings (new salt+hash) and session passphrase
             new_salt = generate_salt()
             self.settings["master_passphrase_salt"] = new_salt.hex()
             self.settings["master_passphrase_hash"] = hash_passphrase(new_pass, new_salt)
             save_settings(self.settings)
-    
+
             self.master_passphrase = new_pass
             self.log("Passphrase changed successfully.")
             self._info("Passphrase changed.")
-    
+
         except Exception as e:
-            # Cleanup temp/new file on error; restore from backup if needed
-            try:
-                if tf and os.path.exists(tf.name):
-                    os.remove(tf.name)
-                if os.path.exists(enc_tmp):
-                    os.remove(enc_tmp)
-                # If we moved the original aside but failed after, restore it
-                if os.path.exists(enc_bak) and not os.path.exists(enc_path):
-                    os.rename(enc_bak, enc_path)
-            finally:
-                self._error(f"Failed to change passphrase: {e}")
-   
+            # If the vault was re-encrypted but save_settings() failed, restore the old passphrase on disk
+            if vault_updated:
+                try:
+                    _gpg_encrypt_json(self.servers, enc_path, current_pass)
+                except Exception:
+                    pass
+            self._error(f"Failed to change passphrase: {e}")
+  
     # ── Folder Commands (New/Rename/Delete) ───────────────────────────────────────
     def on_new_folder(self, widget, param):
         selection = self.tree.get_selection()
@@ -5620,120 +5664,151 @@ class ScarpaConnectionManager(Gtk.Application):
     def on_ssh(self, action, param):
         selection = self.tree.get_selection()
         model, paths = selection.get_selected_rows()
-        
+
         if not paths:
             return self._info("Select a server first.")
         if len(paths) > 1:
             return self._info("Please select exactly ONE server to connect to.")
-            
+
         it = model.get_iter(paths[0])
         node, idx = model.get_value(it, 2)
         if node != "server":
             return self._info("Select a server first.")
-    
+
         cfg = self.ensure_credentials(idx)
         if not cfg:
             self.log("Launch cancelled (missing credentials or user aborted).")
             return
 
-        host = cfg.get("host")
+        host = (cfg.get("host") or "").strip()
+        user = (cfg.get("user") or "").strip()
         port = int(cfg.get("port", 22))
+        if not host or not user:
+            return self._info("Server host and username are required.")
+
         if not self.check_host_connection(host, port, timeout_seconds=3):
             self.log(f"Launch cancelled (No connection to {host}:{port}).")
             return
 
         self.log(f"Launching SSH: {cfg['name']}")
-    
-        # Build forwarding flags
+
+        # Build forwarding flags as discrete argv tokens
         forward_opts = []
         for rule in cfg.get("port_forwards", []):
             t = rule.get("type")
+            src_port = int(rule["source_port"])
             if t == "Dynamic":
-                forward_opts.append(f'-D {int(rule["source_port"])}')
-            elif t == "Local":
-                forward_opts.append(f'-L {int(rule["source_port"])}:{rule["dest_host"]}:{int(rule["dest_port"])}')
-            elif t == "Remote":
-                forward_opts.append(f'-R {int(rule["source_port"])}:{rule["dest_host"]}:{int(rule["dest_port"])}')
-    
+                forward_opts.extend(["-D", str(src_port)])
+            elif t in ("Local", "Remote"):
+                dest_host = (rule.get("dest_host") or "").strip()
+                if not dest_host or any(ch.isspace() for ch in dest_host):
+                    return self._info(f"Invalid forwarding destination host: {dest_host!r}")
+                if ":" in dest_host and not (dest_host.startswith("[") and dest_host.endswith("]")):
+                    dest_host = f"[{dest_host}]"
+                dest_port = int(rule["dest_port"])
+                flag = "-L" if t == "Local" else "-R"
+                forward_opts.extend([flag, f"{src_port}:{dest_host}:{dest_port}"])
+
         auth = cfg.get("auth_method")
         safe_known_hosts = os.path.join(get_user_data_dir(), "known_hosts")
-        
-        cmd_parts = ["spawn", "ssh", f"-oUserKnownHostsFile={safe_known_hosts}", "-oStrictHostKeyChecking=accept-new"]
-        if auth == "password":
-            cmd_parts.append("-o PubkeyAuthentication=no")
 
-        cmd_parts.append("-t")
-        cmd_parts.extend(forward_opts)
-        
-        if auth == "key_file" and cfg.get("key_file"):
-            cmd_parts.extend(["-i", cfg["key_file"]])
-            
-        cmd_parts.extend(["-p", str(cfg.get("port", 22))])
-        cmd_parts.append(f'{cfg["user"]}@{cfg["host"]}')
-    
-        # Just pass the command string! No more Expect logic here!
-        lines = [" ".join(cmd_parts)]
-        self._launch_expect(lines, f"{cfg['name']} SSH", cfg)
-
-    def on_sftp(self, action, param):
-        selection = self.tree.get_selection()
-        model, paths = selection.get_selected_rows()
-        
-        if not paths:
-            return self._info("Select a server first.")
-        if len(paths) > 1:
-            return self._info("Please select exactly ONE server to connect to.")
-            
-        it = model.get_iter(paths[0])
-        node, idx = model.get_value(it, 2)
-        if node != "server":
-            return self._info("Select a server first.")
-    
-        cfg = self.ensure_credentials(idx)
-        if not cfg:
-            self.log("Launch cancelled (missing credentials or user aborted).")
-            return 
-
-        host = cfg.get("host")
-        port = int(cfg.get("port", 22))
-        if not self.check_host_connection(host, port, timeout_seconds=3):
-            self.log(f"Launch cancelled (No connection to {host}:{port}).")
-            return
- 
-        self.log(f"Launching SFTP: {cfg['name']}")
-    
-        auth       = cfg.get("auth_method")
-        port       = cfg.get("port", 22)
-    
-        key_opt    = f"-i {cfg['key_file']}" if auth == "key_file" and cfg.get("key_file") else ""
-        pubkey_opt = "-o PubkeyAuthentication=no" if auth == "password" else ""
-        safe_known_hosts = os.path.join(get_user_data_dir(), "known_hosts")
-        
-        ssh_binary = "ssh" 
+        ssh_binary = "ssh"
         snap_path = os.environ.get("SNAP")
         if snap_path:
             ssh_binary = os.path.join(snap_path, "usr", "bin", "ssh")
 
         cmd_parts = [
-            "sftp", 
-            f"-S {ssh_binary}", 
-            f"-oUserKnownHostsFile={safe_known_hosts}", 
-            "-oStrictHostKeyChecking=accept-new", 
-            "-oBatchMode=no"
+            ssh_binary,
+            f"-oUserKnownHostsFile={safe_known_hosts}",
+            "-oStrictHostKeyChecking=accept-new",
         ]
-        
-        if pubkey_opt:
-            cmd_parts.append(pubkey_opt)
-        if key_opt:
-            cmd_parts.extend(key_opt.split())
-            
-        cmd_parts.extend(["-P", str(port), f'{cfg["user"]}@{cfg["host"]}'])
+        if auth == "password":
+            cmd_parts.extend([
+                "-oPubkeyAuthentication=no",
+                "-oIdentitiesOnly=yes",
+            ])
 
-        # Just pass the command string! No more Expect logic here!
-        lines = [" ".join(cmd_parts)]
-        self._launch_expect(lines, f"{cfg['name']} SFTP", cfg)
+        cmd_parts.append("-t")
+        cmd_parts.extend(forward_opts)
 
-    # Double-click on a server row → launch SSH
+        if auth == "key_file" and cfg.get("key_file"):
+            key_path = os.path.expanduser(cfg["key_file"])
+            if not os.path.isfile(key_path):
+                return self._info(f"Private key file not found:\n{key_path}")
+            cmd_parts.extend([
+                "-oIdentitiesOnly=yes",
+                "-i", key_path,
+            ])
+
+        cmd_parts.extend(["-p", str(port), "--", f"{user}@{host}"])
+
+        self._launch_expect(cmd_parts, cfg["name"], cfg)
+
+    def on_sftp(self, action, param):
+        selection = self.tree.get_selection()
+        model, paths = selection.get_selected_rows()
+
+        if not paths:
+            return self._info("Select a server first.")
+        if len(paths) > 1:
+            return self._info("Please select exactly ONE server to connect to.")
+
+        it = model.get_iter(paths[0])
+        node, idx = model.get_value(it, 2)
+        if node != "server":
+            return self._info("Select a server first.")
+
+        cfg = self.ensure_credentials(idx)
+        if not cfg:
+            self.log("Launch cancelled (missing credentials or user aborted).")
+            return
+
+        host = (cfg.get("host") or "").strip()
+        user = (cfg.get("user") or "").strip()
+        port = int(cfg.get("port", 22))
+        if not host or not user:
+            return self._info("Server host and username are required.")
+
+        if not self.check_host_connection(host, port, timeout_seconds=3):
+            self.log(f"Launch cancelled (No connection to {host}:{port}).")
+            return
+
+        self.log(f"Launching SFTP: {cfg['name']}")
+
+        auth = cfg.get("auth_method")
+        safe_known_hosts = os.path.join(get_user_data_dir(), "known_hosts")
+
+        ssh_binary = "ssh"
+        snap_path = os.environ.get("SNAP")
+        if snap_path:
+            ssh_binary = os.path.join(snap_path, "usr", "bin", "ssh")
+
+        cmd_parts = [
+            "sftp",
+            "-S", ssh_binary,
+            f"-oUserKnownHostsFile={safe_known_hosts}",
+            "-oStrictHostKeyChecking=accept-new",
+            "-oBatchMode=no",
+        ]
+
+        if auth == "password":
+            cmd_parts.extend([
+                "-oPubkeyAuthentication=no",
+                "-oIdentitiesOnly=yes",
+            ])
+        elif auth == "key_file" and cfg.get("key_file"):
+            key_path = os.path.expanduser(cfg["key_file"])
+            if not os.path.isfile(key_path):
+                return self._info(f"Private key file not found:\n{key_path}")
+            cmd_parts.extend([
+                "-oIdentitiesOnly=yes",
+                "-i", key_path,
+            ])
+
+        cmd_parts.extend(["-P", str(port), "--", f"{user}@{host}"])
+
+        self._launch_expect(cmd_parts, f"{cfg['name']} SFTP", cfg)
+
     def on_tree_activate(self, treeview, path, column):
         """Native GTK handler for Double-Clicks"""
         # --- FIX: Kill the rename timer instantly if they fast double-click! ---
@@ -5805,8 +5880,119 @@ class ScarpaConnectionManager(Gtk.Application):
         except Exception as e:
             self._info(f"Failed to launch SFTP GUI: {e}")
   
+    def _launch_rdp_tunnel(self, host, port, jumps_list):
+        """Starts an in-memory multi-hop SSH tunnel with zero temp files or CLI secrets."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            local_port = s.getsockname()[1]
+
+        last_jump = jumps_list[-1]
+        proxy_jumps = jumps_list[:-1]
+
+        proxy_args = []
+        chain_passwords = []
+        for j in proxy_jumps:
+            proxy_args.append(f"{j['user']}@{j['host']}:{int(j['port'])}")
+            chain_passwords.append(j.get("password", ""))
+        chain_passwords.append(last_jump.get("password", ""))
+
+        safe_known_hosts = os.path.join(get_user_data_dir(), "known_hosts")
+        ssh_argv = [
+            "ssh",
+            "-N",
+            "-oPubkeyAuthentication=no",
+            "-oIdentitiesOnly=yes",
+            "-oPreferredAuthentications=password,keyboard-interactive",
+            "-oStrictHostKeyChecking=accept-new",
+            f"-oUserKnownHostsFile={safe_known_hosts}",
+            "-oExitOnForwardFailure=yes",
+        ]
+        if proxy_args:
+            ssh_argv.extend(["-J", ",".join(proxy_args)])
+        ssh_argv.extend([
+            "-L", f"127.0.0.1:{local_port}:{host}:{int(port)}",
+            "-p", str(int(last_jump["port"])),
+            f"{last_jump['user']}@{last_jump['host']}",
+        ])
+
+        tunnel_worker_code = """import json
+import os
+import signal
+import sys
+import time
+import pexpect
+
+cfg = json.loads(os.environ.pop("SCARPA_RDP_TUNNEL_CFG"))
+cmd = cfg["cmd"]
+passwords = cfg["passwords"]
+
+child = pexpect.spawn(cmd[0], cmd[1:], encoding="utf-8")
+
+def _cleanup(signum, frame):
+    try:
+        if child.isalive():
+            child.terminate(force=True)
+    except Exception:
+        pass
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _cleanup)
+signal.signal(signal.SIGINT, _cleanup)
+
+pw_idx = 0
+max_prompts = max(len(passwords) * 3, 3)
+for _ in range(max_prompts):
+    if pw_idx >= len(passwords):
+        break
+    try:
+        idx = child.expect(
+            [
+                r"(?i)are you sure you want to continue connecting",
+                r"(?i)password:",
+                r"(?i)passphrase:",
+                pexpect.EOF,
+                pexpect.TIMEOUT,
+            ],
+            timeout=15,
+        )
+        if idx == 0:
+            child.sendline("yes")
+        elif idx in (1, 2):
+            child.sendline(passwords[pw_idx])
+            pw_idx += 1
+        else:
+            break
+    except Exception:
+        break
+
+try:
+    while child.isalive():
+        time.sleep(0.5)
+finally:
+    try:
+        if child.isalive():
+            child.terminate(force=True)
+    except Exception:
+        pass
+"""
+
+        child_env = {k: v for k, v in os.environ.items() if k != "SCARPA_RDP_TUNNEL_CFG"}
+        child_env["SCARPA_RDP_TUNNEL_CFG"] = json.dumps({
+            "cmd": ssh_argv,
+            "passwords": chain_passwords,
+        })
+
+        tunnel_proc = subprocess.Popen(
+            [sys.executable, "-c", tunnel_worker_code],
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        return local_port, tunnel_proc
+
     def on_rdp(self, action, param):
-         
         if param is not None and isinstance(param, int):
             idx = param
         else:
@@ -5816,26 +6002,26 @@ class ScarpaConnectionManager(Gtk.Application):
                 return self.show_info_dialog("No Selection", "Select a server first.")
             if len(paths) > 1:
                 return self.show_info_dialog("Multiple Selection", "Please select exactly ONE server to connect to.")
-                
+
             it = model.get_iter(paths[0])
             node, idx = model.get_value(it, 2)
             if node != "server":
                 return self.show_info_dialog("Invalid Selection", "Select a server first.")
-    
+
         cfg = self.ensure_credentials(idx)
         if not cfg:
             print("Launch cancelled (missing credentials or user aborted).")
             return
-            
+
         if not cfg.get("rdp_enabled", False):
             self.show_info_dialog(
-                "RDP Not Enabled", 
-                "RDP is not enabled for this server.\n\nPlease edit the server settings and check 'Enable RDP connection' in the RDP tab."
+                "RDP Not Enabled",
+                "RDP is not enabled for this server.\n\nPlease edit the server settings and check 'Enable RDP connection' in the RDP tab.",
             )
             return
-       
+
         host = cfg.get("host")
-        port = int(cfg.get("rdp_port", 3389)) 
+        port = int(cfg.get("rdp_port", 3389))
         user = cfg.get("user", "")
         password = cfg.get("password", "")
         jumps_list = cfg.get("rdp_jumps", [])
@@ -5844,95 +6030,12 @@ class ScarpaConnectionManager(Gtk.Application):
 
         rdp_target_host = host
         rdp_target_port = port
-        tunnel_script_path = ""
-        ssh_cfg_path = ""
+        tunnel_proc = None
 
-        # --- MULTI-PASSWORD SSH TUNNEL LOGIC ---
         if isinstance(jumps_list, list) and len(jumps_list) > 0:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.bind(('127.0.0.1', 0))
-            local_port = s.getsockname()[1]
-            s.close()
-            
-            rdp_target_host = "127.0.0.1"
-            rdp_target_port = local_port
-            
-            last_jump = jumps_list[-1]
-            proxy_jumps = jumps_list[:-1]
-            
-            proxy_args = []
-            chain_passwords = []
-            
-            for j in proxy_jumps:
-                proxy_args.append(f"{j['user']}@{j['host']}:{j['port']}")
-                chain_passwords.append(j['password'])
-            
-            chain_passwords.append(last_jump['password'])
-            
-            ssh_config_content = """Host *
-    PubkeyAuthentication no
-    IdentitiesOnly yes
-    PreferredAuthentications password,keyboard-interactive
-    StrictHostKeyChecking accept-new
-"""
-            tf_ssh = tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf")
-            tf_ssh.write(ssh_config_content)
-            tf_ssh.close()
-            ssh_cfg_path = tf_ssh.name
-
-            proxy_flag = f"-J {','.join(proxy_args)}" if proxy_args else ""
-            
-            ssh_cmd = f"ssh -F {ssh_cfg_path} -N {proxy_flag} -L {local_port}:{host}:{port} {last_jump['user']}@{last_jump['host']} -p {last_jump['port']}"
-            
-            pexpect_code = f"""import pexpect
-import sys
-import time
-
-cmd = '''{ssh_cmd}'''
-passwords = {chain_passwords}
-
-log_file = open('/tmp/scarpa_rdp_tunnel.log', 'w')
-log_file.write(f"Starting SSH Tunnel Command: {{cmd}}\\n")
-
-child = pexpect.spawn(cmd, encoding='utf-8', logfile=log_file)
-
-pw_idx = 0
-for _ in range(len(passwords) * 3):
-    if pw_idx >= len(passwords):
-        break
-    try:
-        idx = child.expect(['(?i)are you sure you want to continue connecting', '(?i)password:', '(?i)passphrase:', pexpect.EOF, pexpect.TIMEOUT], timeout=15)
-        
-        if idx == 0:
-            child.sendline('yes')
-            log_file.write("\\n[SCARPA] Auto-answered YES to host key.\\n")
-        elif idx in (1, 2):
-            child.sendline(passwords[pw_idx])
-            log_file.write(f"\\n[SCARPA] Sent password {{pw_idx + 1}}/{{len(passwords)}}.\\n")
-            pw_idx += 1
-        else:
-            log_file.write("\\n[SCARPA] Reached EOF or TIMEOUT before sending all passwords.\\n")
-            break
-    except Exception as e:
-        log_file.write(f"\\n[SCARPA] Exception during expect loop: {{e}}\\n")
-        break
-
-log_file.write("\\n[SCARPA] Tunnel initialization complete. Holding open...\\n")
-log_file.flush()
-
-try:
-    while child.isalive():
-        time.sleep(1)
-except KeyboardInterrupt:
-    pass
-
-log_file.write("\\n[SCARPA] Tunnel closed.\\n")
-log_file.close()
-"""
-            tf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".py")
-            tf.write(pexpect_code)
-            tf.close()
-            tunnel_script_path = tf.name
+            print(f"Establishing SSH tunnel via {len(jumps_list)} jump hosts...")
+            rdp_target_host, tunnel_proc = self._launch_rdp_tunnel(host, port, jumps_list)
+            rdp_target_port, rdp_target_host = rdp_target_host, "127.0.0.1"
 
         if shutil.which("xfreerdp3"):
             cmd_base = "xfreerdp3"
@@ -5942,12 +6045,11 @@ log_file.close()
             cmd_base = "xfreerdp"
 
         cmd_parts = [cmd_base, f"/v:{rdp_target_host}:{rdp_target_port}"]
-        
+
         server_name = cfg.get("name", "RDP Session")
         cmd_parts.append(f"/title:{server_name}")
 
-        res_setting = cfg.get("rdp_res", "Dynamic")        
-                
+        res_setting = cfg.get("rdp_res", "Dynamic")
         if res_setting == "Fullscreen":
             cmd_parts.append("/f")
         elif res_setting == "Dynamic":
@@ -5955,68 +6057,60 @@ log_file.close()
         elif "x" in res_setting:
             cmd_parts.append(f"/size:{res_setting}")
 
-        if cfg.get("rdp_clipboard", True): cmd_parts.append("+clipboard")
+        if cfg.get("rdp_clipboard", True):
+            cmd_parts.append("+clipboard")
 
-        if cfg.get("rdp_audio", False): 
+        if cfg.get("rdp_audio", False):
             cmd_parts.append("/sound:sys:pulse,quality:high,latency:200")
             cmd_parts.append("/network:wan")
 
-        if cfg.get("rdp_cert_ignore", True): cmd_parts.append("/cert:ignore")
+        if cfg.get("rdp_cert_ignore", True):
+            cmd_parts.append("/cert:ignore")
 
         if cfg.get("rdp_drive", False):
-            shared_folder = cfg.get("rdp_drive_path", os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~')))
-            folder_name = os.path.basename(shared_folder)
-            if not folder_name:
-                folder_name = "shared_drive"
+            shared_folder = cfg.get("rdp_drive_path", os.environ.get("SNAP_REAL_HOME", os.path.expanduser("~")))
+            folder_name = os.path.basename(shared_folder) or "shared_drive"
             cmd_parts.append(f"/drive:{folder_name},{shared_folder}")
 
-        if user: cmd_parts.append(f"/u:{user}")
-        if password: cmd_parts.append(f"/p:{password}")
+        if user:
+            cmd_parts.append(f"/u:{user}")
+        if password:
+            cmd_parts.append("/from-stdin")
 
-        # --- Force FreeRDP to output connection status ---
         cmd_parts.append("/log-level:INFO")
 
+        def _stop_tunnel():
+            if tunnel_proc and tunnel_proc.poll() is None:
+                try:
+                    tunnel_proc.terminate()
+                    tunnel_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        tunnel_proc.kill()
+                    except Exception:
+                        pass
+
         try:
-            # 1. Trick FreeRDP into a pseudo-terminal to defeat C block-buffering!
             master_fd, slave_fd = pty.openpty()
+            rdp_proc = [None]
+            cancelled = {"value": False}
 
-            if tunnel_script_path:
-                print(f"Establishing SSH tunnel via {len(jumps_list)} jump hosts...")
-                freerdp_cmd_str = " ".join(shlex.quote(p) for p in cmd_parts)
-                python_exe = sys.executable
-                
-                wrapper_script = f"""
-                {python_exe} {tunnel_script_path} &
-                SSH_PID=$!
-                sleep 6
-                {freerdp_cmd_str}
-                kill $SSH_PID
-                rm -f {tunnel_script_path}
-                rm -f {ssh_cfg_path}
-                """
-                proc = subprocess.Popen(["bash", "-c", wrapper_script], stdout=slave_fd, stderr=subprocess.STDOUT, close_fds=True)
-            else:
-                proc = subprocess.Popen(cmd_parts, stdout=slave_fd, stderr=subprocess.STDOUT, close_fds=True)
-
-            os.close(slave_fd)
-            print("RDP connection launched successfully.")
-
-            # 2. Create the Progress Dialog 
-            from gi.repository import GLib
-            
             prog_dlg = Gtk.Dialog(title="Connecting...")
             prog_dlg.set_keep_above(True)
             prog_dlg.set_size_request(350, 100)
             prog_dlg.set_resizable(False)
             prog_dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
-            
-            if hasattr(self, 'win'):
+
+            if hasattr(self, "win") and self.win:
                 self.win.set_sensitive(False)
-            
+
             box = prog_dlg.get_content_area()
             box.set_spacing(15)
-            box.set_margin_top(20); box.set_margin_bottom(20); box.set_margin_start(20); box.set_margin_end(20)
-            
+            box.set_margin_top(20)
+            box.set_margin_bottom(20)
+            box.set_margin_start(20)
+            box.set_margin_end(20)
+
             hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=15)
             spinner = Gtk.Spinner()
             spinner.start()
@@ -6025,128 +6119,233 @@ log_file.close()
             hbox.pack_start(spinner, False, False, 0)
             hbox.pack_start(lbl, False, False, 0)
             box.pack_start(hbox, True, True, 0)
-            
+
             show_timer = [None]
+
             def _show_dialog():
-                if proc.poll() is None:
+                if not cancelled["value"] and (rdp_proc[0] is None or rdp_proc[0].poll() is None):
                     prog_dlg.show_all()
                 show_timer[0] = None
                 return False
+
             show_timer[0] = GLib.timeout_add(400, _show_dialog)
-            
+
             def on_cancel(dialog, response_id):
-                if proc.poll() is None:
-                    proc.terminate()
-                if hasattr(self, 'win'):
+                cancelled["value"] = True
+                if rdp_proc[0] and rdp_proc[0].poll() is None:
+                    rdp_proc[0].terminate()
+                _stop_tunnel()
+                if hasattr(self, "win") and self.win:
                     self.win.set_sensitive(True)
                 dialog.hide()
                 dialog.destroy()
+
             prog_dlg.connect("response", on_cancel)
 
-            # 3. Threaded monitor: STRICT TEXT CLUES ONLY WITH DEBUG PRINTS
-            def monitor_rdp_process(process, server_name, dialog, master_fd):
+            def monitor_rdp_process():
                 state = {"connected": False, "closed": False, "err_text": ""}
                 error_dialog_pending = {"value": False}
-                
+                slave_closed = False
+
                 def _close_ui(force=False):
                     if not state["closed"]:
                         if error_dialog_pending["value"] and not force:
                             return False
-                            
                         state["closed"] = True
                         if show_timer[0] is not None:
-                            try: GLib.source_remove(show_timer[0])
-                            except Exception: pass
-                        
-                        if hasattr(self, 'win'):
+                            try:
+                                GLib.source_remove(show_timer[0])
+                            except Exception:
+                                pass
+                        if hasattr(self, "win") and self.win:
                             self.win.set_sensitive(True)
-                        
-                        dialog.set_transient_for(None)
-                        dialog.hide()
-                        dialog.destroy()
+                        prog_dlg.set_transient_for(None)
+                        prog_dlg.hide()
+                        prog_dlg.destroy()
                     return False
-                
-                def consume_stdout():
-                    try:
-                        while True:
-                            data = os.read(master_fd, 1024)
-                            if not data:
+
+                try:
+                    # Wait for the SSH tunnel port to open before starting FreeRDP
+                    if tunnel_proc is not None:
+                        deadline = time.monotonic() + 15.0
+                        tunnel_ready = False
+                        while time.monotonic() < deadline and not cancelled["value"]:
+                            if tunnel_proc.poll() is not None:
                                 break
-                            
-                            chunk = data.decode('utf-8', errors='replace')
-                            state["err_text"] += chunk
-                            
-                            clues = ["framebuffer format", "loading dynamic virtual channel", "loaded fake backend", "registered ["]
-                            
-                            if not state["connected"]:
-                                for c in clues:
-                                    if c in state["err_text"].lower():
-                                        state["connected"] = True
-                                        GLib.idle_add(_close_ui)
-                                        break
-                    except OSError:
-                        pass
-                    except Exception: 
-                        pass                        
+                            try:
+                                with socket.create_connection(("127.0.0.1", rdp_target_port), timeout=0.25):
+                                    tunnel_ready = True
+                                    break
+                            except OSError:
+                                time.sleep(0.15)
 
-                reader_thread = threading.Thread(target=consume_stdout, daemon=True)
-                reader_thread.start()
-                
-                # --- The Wait Loop ---
-                # Completely removed the line-count rule! It just safely waits.
-                while process.poll() is None:
-                    time.sleep(0.3)
-                            
-                reader_thread.join(timeout=1.0)
-                
-                # --- Smart Exit Logic ---
-                full_log = state["err_text"]
-                clean_exit = (process.returncode == 0)
-                user_cancelled = process.returncode in (-15, -9, 15, 9)
-                
-                failed_to_connect = not state["connected"] and not user_cancelled and not clean_exit
-                crashed_after_connect = state["connected"] and process.returncode not in (0, 130, 131, 255)
+                        if cancelled["value"]:
+                            return
 
-                if failed_to_connect or crashed_after_connect:
-                    error_dialog_pending["value"] = True
-                    
-                    if "ERRCONNECT_LOGON_FAILURE" in full_log or "Logon failure" in full_log:
-                        friendly_msg = "Authentication failed! Please double-check your username and password."
-                    elif "ERRCONNECT_CONNECT_FAILED" in full_log or "Connection refused" in full_log or "getaddrinfo" in full_log or "Name or service not known" in full_log or "timeout" in full_log.lower():
-                        friendly_msg = "Could not reach the server. Verify the Host IP, ensure it is powered on, and check if port is correct/open."
-                    elif "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" in full_log:
-                        friendly_msg = "Security negotiation failed. The target server might require different Network Level Authentication (NLA) settings."
-                    elif "ERRINFO_SERVER_DENIED_CONNECTION" in full_log:
-                        friendly_msg = "The server explicitly denied the connection. Your user account might not have Remote Desktop permissions."
-                    else:
-                        friendly_msg = "An unexpected connection error occurred or the request timed out."
+                        if not tunnel_ready:
+                            error_dialog_pending["value"] = True
+                            err_msg = (
+                                f"Failed to establish SSH jump-host tunnel for: {server_name}\n\n"
+                                "Verify your jump-host addresses, ports, usernames, and passwords."
+                            )
 
-                    error_lines = [l.strip() for l in full_log.split('\n') if "[ERROR]" in l]
-                    short_raw_error = error_lines[0] if error_lines else "No specific error trace available in the logs."
+                            def _show_tunnel_err():
+                                try:
+                                    self.show_info_dialog("SSH Tunnel Error", err_msg)
+                                finally:
+                                    _close_ui(force=True)
+                                return False
 
-                    msg = (
-                        f"Failed to connect to: {server_name}\n"
-                        f"Exit Code: {process.returncode}\n\n"
-                        f"Diagnosis:\n{friendly_msg}\n\n"
-                        f"Technical Detail:\n{short_raw_error}"
+                            GLib.idle_add(_show_tunnel_err)
+                            return
+
+                    process = subprocess.Popen(
+                        cmd_parts,
+                        stdin=subprocess.PIPE if password else subprocess.DEVNULL,
+                        stdout=slave_fd,
+                        stderr=subprocess.STDOUT,
+                        close_fds=True,
                     )
-                    
-                    def _show_error_and_close():
+                    rdp_proc[0] = process
+                    os.close(slave_fd)
+                    slave_closed = True
+
+                    if password and process.stdin:
                         try:
-                            self.show_info_dialog("RDP Connection Error", msg)
+                            stdin_payload = f"{password}\n" if user else f"\n{password}\n"
+                            process.stdin.write(stdin_payload.encode("utf-8"))
+                            process.stdin.flush()
+                        finally:
+                            process.stdin.close()
+
+                    print("RDP connection launched successfully.")
+
+                    def consume_stdout():
+                        try:
+                            while True:
+                                data = os.read(master_fd, 1024)
+                                if not data:
+                                    break
+                                chunk = data.decode("utf-8", errors="replace")
+                                state["err_text"] += chunk
+
+                                clues = [
+                                    "framebuffer format",
+                                    "loading dynamic virtual channel",
+                                    "loaded fake backend",
+                                    "registered [",
+                                ]
+                                if not state["connected"]:
+                                    for c in clues:
+                                        if c in state["err_text"].lower():
+                                            state["connected"] = True
+                                            GLib.idle_add(_close_ui)
+                                            break
+                        except OSError:
+                            pass
+                        except Exception:
+                            pass
+
+                    reader_thread = threading.Thread(target=consume_stdout, daemon=True)
+                    reader_thread.start()
+
+                    while process.poll() is None:
+                        time.sleep(0.3)
+
+                    reader_thread.join(timeout=1.0)
+
+                    full_log = state["err_text"]
+                    clean_exit = process.returncode == 0
+                    user_cancelled = cancelled["value"] or process.returncode in (-15, -9, 15, 9)
+
+                    failed_to_connect = not state["connected"] and not user_cancelled and not clean_exit
+                    crashed_after_connect = state["connected"] and process.returncode not in (0, 130, 131, 255)
+
+                    if failed_to_connect or crashed_after_connect:
+                        error_dialog_pending["value"] = True
+
+                        if "ERRCONNECT_LOGON_FAILURE" in full_log or "Logon failure" in full_log:
+                            friendly_msg = "Authentication failed! Please double-check your username and password."
+                        elif (
+                            "ERRCONNECT_CONNECT_FAILED" in full_log
+                            or "Connection refused" in full_log
+                            or "getaddrinfo" in full_log
+                            or "Name or service not known" in full_log
+                            or "timeout" in full_log.lower()
+                        ):
+                            friendly_msg = "Could not reach the server. Verify the Host IP, ensure it is powered on, and check if port is correct/open."
+                        elif "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" in full_log:
+                            friendly_msg = "Security negotiation failed. The target server might require different Network Level Authentication (NLA) settings."
+                        elif "ERRINFO_SERVER_DENIED_CONNECTION" in full_log:
+                            friendly_msg = "The server explicitly denied the connection. Your user account might not have Remote Desktop permissions."
+                        else:
+                            friendly_msg = "An unexpected connection error occurred or the request timed out."
+
+                        error_lines = [l.strip() for l in full_log.split("\n") if "[ERROR]" in l]
+                        short_raw_error = error_lines[0] if error_lines else "No specific error trace available in the logs."
+
+                        msg = (
+                            f"Failed to connect to: {server_name}\n"
+                            f"Exit Code: {process.returncode}\n\n"
+                            f"Diagnosis:\n{friendly_msg}\n\n"
+                            f"Technical Detail:\n{short_raw_error}"
+                        )
+
+                        def _show_error_and_close():
+                            try:
+                                self.show_info_dialog("RDP Connection Error", msg)
+                            finally:
+                                _close_ui(force=True)
+                            return False
+
+                        GLib.idle_add(_show_error_and_close)
+                    else:
+                        GLib.idle_add(_close_ui)
+
+                except FileNotFoundError:
+                    _stop_tunnel()
+                    error_dialog_pending["value"] = True
+
+                    def _show_missing_dep():
+                        try:
+                            self.show_info_dialog(
+                                "Missing Dependency",
+                                "No RDP engine found.\nPlease install it using:\nsudo apt install freerdp3-x11",
+                            )
                         finally:
                             _close_ui(force=True)
                         return False
 
-                    GLib.idle_add(_show_error_and_close)
-                else:
-                    GLib.idle_add(_close_ui)
+                    GLib.idle_add(_show_missing_dep)
+                except Exception as e:
+                    _stop_tunnel()
+                    error_dialog_pending["value"] = True
+                    err_str = str(e)
 
-            threading.Thread(target=monitor_rdp_process, args=(proc, cfg.get("name"), prog_dlg, master_fd), daemon=True).start()
+                    def _show_launch_err():
+                        try:
+                            self.show_info_dialog("Launch Failed", f"Failed to launch RDP session:\n{err_str}")
+                        finally:
+                            _close_ui(force=True)
+                        return False
 
-        except FileNotFoundError:
-            self.show_info_dialog("Missing Dependency", "No RDP engine found.\nPlease install it using:\nsudo apt install freerdp3-x11")
+                    GLib.idle_add(_show_launch_err)
+                finally:
+                    if not slave_closed:
+                        try:
+                            os.close(slave_fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+                    _stop_tunnel()
+
+            threading.Thread(target=monitor_rdp_process, daemon=True).start()
+
         except Exception as e:
+            _stop_tunnel()
             self.show_info_dialog("Launch Failed", f"Failed to launch RDP session:\n{e}")
 
     def _strip_ansi(self, text):
@@ -6310,37 +6509,43 @@ log_file.close()
             self._error("This server configuration no longer exists.")
 
     # ── Generate & Launch Pexpect Script ──────────────────────────────────────
-    def _launch_expect(self, lines, title, cfg):
-        # 1. Parse the SSH/SFTP command directly from your existing setup
-        spawn_line = lines[0].strip()
-        if spawn_line.startswith("spawn "):
-            spawn_line = spawn_line[6:]
-            
+    def _launch_expect(self, cmd_parts, title, cfg):
+        # Accept either an argv list (preferred) or legacy command string
+        if isinstance(cmd_parts, str):
+            spawn_line = cmd_parts.strip()
+            if spawn_line.startswith("spawn "):
+                spawn_line = spawn_line[6:]
+            cmd_argv = shlex.split(spawn_line)
+        else:
+            cmd_argv = list(cmd_parts)
+            if cmd_argv and cmd_argv[0] == "spawn":
+                cmd_argv = cmd_argv[1:]
+
         python_exe = sys.executable
 
-        # 2. Setup Real-time Logging 
+        # 2. Setup Real-time Logging
         raw_log_path = None
         logging_stop_event = None
-        
-        # --- THE FIX: Pull settings directly from the config! ---
+
         is_logging = cfg.get("logging_enabled", False)
         final_log_path = cfg.get("log_path", "")
-        
+
         if is_logging and final_log_path:
             try:
                 if cfg.get("log_mode", "append") == "overwrite":
-                    with open(final_log_path, 'w') as f:
-                        f.write("")
-                
-                raw_log_path = os.path.join(tempfile.gettempdir(), f"scarpacm_raw_{uuid.uuid4().hex[:8]}.log")
-                open(raw_log_path, 'w').close()
-                
+                    fd_final = os.open(final_log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    os.close(fd_final)
+
+                # mkstemp creates the raw stream file with strict 0o600 permissions
+                raw_fd, raw_log_path = tempfile.mkstemp(prefix="scarpacm_raw_", suffix=".log")
+                os.close(raw_fd)
+
                 logging_stop_event = threading.Event()
                 t = threading.Thread(
                     target=self._log_monitor,
                     args=(raw_log_path, final_log_path, logging_stop_event, cfg)
                 )
-                t.daemon = True 
+                t.daemon = True
                 t.start()
             except Exception as e:
                 print(f"Failed to setup logging: {e}", file=sys.stderr)
@@ -6348,9 +6553,9 @@ log_file.close()
                     os.remove(raw_log_path)
                 raw_log_path = None
 
-        # 3. Create the Pure-Python "Pexpect Wrapper"
+        # 3. Build Session Config (Passed in memory via child env, never written to /tmp)
         script_cfg = {
-            "cmd": spawn_line,
+            "cmd": cmd_argv,
             "raw_log_path": raw_log_path or "",
             "password": cfg.get("password", "") if cfg.get("auth_method") == "password" else "",
             "auto_sequence": cfg.get("auto_sequence", []),
@@ -6360,8 +6565,8 @@ log_file.close()
             "cmd_file_enabled": cfg.get("cmd_file_enabled", False),
             "cmd_file_path": cfg.get("cmd_file_path", "")
         }
-        
-        wrapper_code = f"""import sys
+
+        wrapper_code = """import sys
 import os
 import time
 import json
@@ -6370,16 +6575,20 @@ import struct
 import fcntl
 import termios
 import signal
-import shlex
 import pexpect
 import re
 
-cfg = json.loads('''{json.dumps(script_cfg)}''')
+# Pop immediately so the secret payload does not linger in the child environment
+cfg = json.loads(os.environ.pop("SCARPA_SESSION_CFG"))
 
 # --- 1. Dual Logger (Pure Stream Only) ---
 class DualLogger:
     def __init__(self, path):
-        self.f = open(path, 'a', encoding='utf-8') if path else None
+        if path:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            self.f = os.fdopen(fd, 'a', encoding='utf-8')
+        else:
+            self.f = None
         self.mute_screen = False
         self.screen_buffer = ""
         
@@ -6396,10 +6605,12 @@ class DualLogger:
             
     def dump_to_screen(self):
         if self.screen_buffer:
-            sys.stdout.write(self.screen_buffer)
-            sys.stdout.flush()
+            clean_output = self.screen_buffer.lstrip('\\r\\n')
+            if clean_output:
+                sys.stdout.write(clean_output)
+                sys.stdout.flush()
             self.screen_buffer = ""
-        self.mute_screen = False
+        self.mute_screen = False    
         
     def flush(self):
         sys.stdout.flush()
@@ -6407,8 +6618,7 @@ class DualLogger:
 
 logger = DualLogger(cfg['raw_log_path'])
 
-cmd_parts = shlex.split(cfg['cmd'])
-
+cmd_parts = cfg['cmd']
 child = pexpect.spawn(cmd_parts[0], cmd_parts[1:], encoding='utf-8')
 child.logfile_read = logger
 
@@ -6509,18 +6719,8 @@ except Exception:
 
 if logger.f: logger.f.close()
 """
-
-
-
- 	
-        # 4. Save and Execute the Wrapper
-        tf = None
+        # 4. Launch directly via python -c with session config injected only into child env
         try:
-            tf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".py")
-            tf.write(wrapper_code)
-            tf.close()
-            os.chmod(tf.name, 0o700)
-
             terminal = Vte.Terminal()
             self.apply_appearance_to_terminal(terminal, cfg)
             terminal.connect("key-press-event", self._on_terminal_key_press)
@@ -6549,12 +6749,12 @@ if logger.f: logger.f.close()
                 if logging_stop_event:
                     logging_stop_event.set()
                 term_window.close()
-                if os.path.exists(tf.name):
-                    os.remove(tf.name)
-         
+
             terminal.connect("child-exited", on_child_exited)
-            
-            argv = [python_exe, tf.name]
+
+            argv = [python_exe, "-c", wrapper_code]
+            child_env = [e for e in GLib.get_environ() if not e.startswith("SCARPA_SESSION_CFG=")]
+            child_env.append(f"SCARPA_SESSION_CFG={json.dumps(script_cfg)}")
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -6562,8 +6762,8 @@ if logger.f: logger.f.close()
                     Vte.PtyFlags.DEFAULT,
                     os.environ.get('HOME', '/tmp'),
                     argv,
-                    GLib.get_environ(),
-                    GLib.SpawnFlags.SEARCH_PATH, 
+                    child_env,
+                    GLib.SpawnFlags.SEARCH_PATH,
                     None,
                     None,
                 )
@@ -6571,14 +6771,12 @@ if logger.f: logger.f.close()
             scrolled_window = Gtk.ScrolledWindow()
             scrolled_window.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
             scrolled_window.add(terminal)
-            
+
             term_window.add(scrolled_window)
             term_window.show_all()
-            
+
         except Exception as e:
             self._error(f"Failed to launch terminal: {e}")
-            if tf and os.path.exists(tf.name):
-                os.remove(tf.name)
             if logging_stop_event:
                 logging_stop_event.set()
             if raw_log_path and os.path.exists(raw_log_path):
@@ -7169,39 +7367,19 @@ if logger.f: logger.f.close()
         log_entry = Gtk.Entry(); log_entry.set_size_request(280, -1)
         log_btn   = Gtk.Button(label="Browse")
         
-        # Sandbox check directly inside the logging browse button
         def _browse_log_inline(w):
-            d = Gtk.FileChooserDialog("Select Log File", dlg, Gtk.FileChooserAction.SAVE)
-            real_home = os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~'))
-            d.set_current_folder(real_home)
-            d.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
-            
-            if d.run() == Gtk.ResponseType.OK:
-                filename = d.get_filename()
-                is_safe = os.path.abspath(filename).startswith(os.path.abspath(real_home))
-                
-                if not is_safe:
-                    warn_dlg = Gtk.MessageDialog(
-                        transient_for=dlg, modal=True,
-                        message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK,
-                        text="Sandbox Restriction"
-                    )
-                    warn_dlg.format_secondary_markup(
-                         "You are running the Snap version of Scarpa Connection Manager.\n\n"
-                        "Due to strict security sandboxing, local file access is restricted "
-                        f"to your home directory:\n<b>{real_home}</b>\n\n"
-                        "If you need full local file-system access, we recommend installing the PPA version:\n\n"
-                        "<tt>sudo add-apt-repository ppa:larre-b-larsson/scarpa-connection-manager\n"
-                        "sudo apt update\n"
-                        "sudo apt install scarpa-connection-manager</tt>"
-                    ) 
-                    warn_dlg.run()
-                    warn_dlg.destroy()
-                    d.destroy()
-                    return
+          d = Gtk.FileChooserDialog("Select Log File", dlg, Gtk.FileChooserAction.SAVE)
+          real_home = os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~'))
+          d.set_current_folder(real_home)
+          d.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
 
-                log_entry.set_text(filename)
-            d.destroy()
+          if d.run() == Gtk.ResponseType.OK:
+              filename = d.get_filename()
+              if not is_safe_sandbox_path(filename, d):
+                  d.destroy()
+                  return
+              log_entry.set_text(filename)
+          d.destroy()
 
         log_btn.connect("clicked", _browse_log_inline)
         log_grid.attach(log_entry, 0, 1, 1, 1)
@@ -7340,33 +7518,15 @@ if logger.f: logger.f.close()
             real_home = os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~'))
             d.set_current_folder(real_home)
             d.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
-            
+
             if d.run() == Gtk.ResponseType.OK:
                 filename = d.get_filename()
-                is_safe = os.path.abspath(filename).startswith(os.path.abspath(real_home))
-                
-                if not is_safe:
-                    warn_dlg = Gtk.MessageDialog(
-                        transient_for=dlg, modal=True,
-                        message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK,
-                        text="Sandbox Restriction"
-                    )
-                    warn_dlg.format_secondary_markup(
-                        "You are running the Snap version of Scarpa Connection Manager.\n\n"
-                        "Due to strict security sandboxing, local file access is restricted "
-                        f"to your home directory:\n<b>{real_home}</b>\n\n"
-                        "If you need full local file-system access, we recommend installing the PPA version:\n\n"
-                        "<tt>sudo add-apt-repository ppa:larre-b-larsson/scarpa-connection-manager\n"
-                        "sudo apt update\n"
-                        "sudo apt install scarpa-connection-manager</tt>"
-                    )
-                    warn_dlg.run()
-                    warn_dlg.destroy()
+                if not is_safe_sandbox_path(filename, d):
                     d.destroy()
                     return
 
                 ent_cmd.set_text(filename)
-                
+
             d.destroy()
 
         btn_cmd.connect("clicked", _browse_cmd)
@@ -8002,19 +8162,22 @@ if logger.f: logger.f.close()
             break
     
         dlg.destroy()
-    
+
         if result:
-            if result["logging_enabled"]:
-                os.makedirs(os.path.dirname(result["log_path"]), exist_ok=True)
-                if not os.path.exists(result["log_path"]):
-                    open(result["log_path"], "w").close()
-    
+            if result["logging_enabled"] and result["log_path"]:
+                log_dir = os.path.dirname(result["log_path"])
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
+                fd = os.open(result["log_path"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                os.close(fd)
+                os.chmod(result["log_path"], 0o600)
+
             if is_edit:
                 # Fallback to automatically find idx if missing
                 actual_idx = idx
                 if actual_idx is None and cfg in self.servers:
                     actual_idx = self.servers.index(cfg)
-                    
+
                 if actual_idx is not None:
                     self.servers[actual_idx].clear()
                     self.servers[actual_idx].update(result)
@@ -8026,17 +8189,18 @@ if logger.f: logger.f.close()
             else:
                 self.servers.append(result)
                 self.log(f"Added '{result['name']}'")
-                
-                # --- FIX: Tell the UI to force expand the folder so we see the new server ---
-                try: root_val = ROOT_FOLDER
-                except NameError: root_val = "Session"
+
+                try:
+                    root_val = ROOT_FOLDER
+                except NameError:
+                    root_val = "Session"
                 self._force_expand = result.get("folder", root_val)
-   
+
             try:
                 save_servers(self.servers, self.master_passphrase)
             except Exception as e:
                 self._error(f"Failed to save servers after add/edit: {e}")
-    
+
             self.reload_folders()
             self.populate_tree()
             self.tree.expand_row(Gtk.TreePath.new_from_string("0"), False)

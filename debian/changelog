@@ -1,3 +1,9 @@
+scarpa-connection-manager (1.2.24-14) resolute; urgency=medium
+
+  * Several security hardening improvments
+
+ -- Tomas Larsson <larre.b.larsson@gmail.com>  Wed, 16 Dec 2026 09:30:00 +0100
+
 scarpa-connection-manager (1.2.24-13) resolute; urgency=medium
 
   * Add Ubuntu 26.10 (Stonking Stingray) to PPA release targets second try.
