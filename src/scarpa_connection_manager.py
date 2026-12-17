@@ -819,7 +819,7 @@ def _resolve_child_path(base_dir, child_name):
     return candidate
 
 class SFTPWindow(Gtk.Window):
-    def __init__(self, parent_win, host, port, username, password=None, private_key=None):
+    def __init__(self, parent_win, host, port, username, password=None, private_key=None, jump_hosts=None):
         super().__init__(title=f"SFTP: {username}@{host}")
         self.set_default_size(1100, 600) 
         self.set_transient_for(parent_win)
@@ -830,9 +830,12 @@ class SFTPWindow(Gtk.Window):
         self.username = username
         self.password = password
         self.private_key = private_key
-        
+        self.jump_hosts = list(jump_hosts) if jump_hosts else []
+
         self.sftp = None
         self.transport = None
+        self.jump_transports = []
+        self._closing = False
         
         self.current_remote_dir = "/"
         self.current_local_dir = os.path.expanduser("~")
@@ -1861,11 +1864,7 @@ class SFTPWindow(Gtk.Window):
 
         raise RuntimeError(f"Unsupported or invalid private key format: {last_err}")
 
-    def _verify_remote_host_key(self, transport):
-        """
-        Enforce Trust-On-First-Use (accept-new) against Scarpa's known_hosts file,
-        blocking and warning immediately on host key mismatches.
-        """
+    def _verify_remote_host_key(self, transport, host=None, port=None):
         remote_key = transport.get_remote_server_key()
         key_type = remote_key.get_name()
         fingerprint = f"SHA256:{base64.b64encode(hashlib.sha256(remote_key.asbytes()).digest()).decode('ascii').rstrip('=')}"
@@ -1878,7 +1877,9 @@ class SFTPWindow(Gtk.Window):
         if os.path.exists(safe_known_hosts):
             host_keys.load(safe_known_hosts)
 
-        host_entry = f"[{self.host}]:{self.port}" if int(self.port) != 22 else self.host
+        target_host = host if host is not None else self.host
+        target_port = int(port if port is not None else self.port)
+        host_entry = f"[{target_host}]:{target_port}" if target_port != 22 else target_host
         known_for_host = host_keys.lookup(host_entry)
 
         if known_for_host is not None:
@@ -1899,50 +1900,121 @@ class SFTPWindow(Gtk.Window):
 
     def connect_to_server(self):
         self.set_status("Connecting...")
-
+        
         def _connect_worker():
             transport = None
+            jump_transports = []
             try:
-                transport = paramiko.Transport((self.host, int(self.port)))
+                prev_transport = None
+                total_hops = len(self.jump_hosts)
+        
+                for hop_idx, hop in enumerate(self.jump_hosts):
+                    hop_host = hop["host"]
+                    hop_port = int(hop.get("port", 22))
+                    hop_user = hop.get("user", "")
+                    hop_pass = hop.get("password", "")
+                    hop_key = hop.get("key_path", "")
+        
+                    GLib.idle_add(
+                        self.set_status,
+                        f"Connecting via jump host {hop_idx + 1}/{total_hops} ({hop_host})..."
+                    )
+        
+                    if prev_transport is None:
+                        hop_transport = paramiko.Transport((hop_host, hop_port))
+                    else:
+                        chan = prev_transport.open_channel(
+                            "direct-tcpip",
+                            (hop_host, hop_port),
+                            ("127.0.0.1", 0),
+                        )
+                        hop_transport = paramiko.Transport(chan)
+        
+                    hop_transport.start_client(timeout=15)
+                    self._verify_remote_host_key(hop_transport, hop_host, hop_port)
+        
+                    if hop_key:
+                        pkey = self._load_private_key(hop_key)
+                        hop_transport.auth_publickey(hop_user, pkey)
+                    else:
+                        hop_transport.auth_password(hop_user, hop_pass)
+        
+                    jump_transports.append(hop_transport)
+                    prev_transport = hop_transport
+        
+                if prev_transport is not None:
+                    GLib.idle_add(self.set_status, f"Connecting to {self.host} via jump chain...")
+                    target_chan = prev_transport.open_channel(
+                        "direct-tcpip",
+                        (self.host, int(self.port)),
+                        ("127.0.0.1", 0),
+                    )
+                    transport = paramiko.Transport(target_chan)
+                else:
+                    transport = paramiko.Transport((self.host, int(self.port)))
+        
                 transport.start_client(timeout=15)
-
+        
                 # Verify server host key BEFORE sending any password or private key signature
-                self._verify_remote_host_key(transport)
-
+                self._verify_remote_host_key(transport, self.host, self.port)
+        
                 if self.private_key:
                     pkey = self._load_private_key(self.private_key)
                     transport.auth_publickey(self.username, pkey)
                 else:
                     transport.auth_password(self.username, self.password or "")
-
+        
                 sftp = paramiko.SFTPClient.from_transport(transport)
                 initial_dir = sftp.normalize(".")
-
+        
                 def _on_connected():
+                    if self._closing:
+                        try:
+                            sftp.close()
+                        except Exception:
+                            pass
+                        try:
+                            transport.close()
+                        except Exception:
+                            pass
+                        for jt in reversed(jump_transports):
+                            try:
+                                jt.close()
+                            except Exception:
+                                pass
+                        return False
+        
+                    self.jump_transports = jump_transports
                     self.transport = transport
                     self.sftp = sftp
                     self.current_remote_dir = initial_dir
                     self.load_remote_directory(self.current_remote_dir)
                     return False
-
+        
                 GLib.idle_add(_on_connected)
-
+        
             except Exception as exc:
                 if transport:
                     try:
                         transport.close()
                     except Exception:
                         pass
+                for jt in reversed(jump_transports):
+                    try:
+                        jt.close()
+                    except Exception:
+                        pass
                 err_msg = str(exc)
-
+        
                 def _on_connect_error():
-                    self.set_status(f"Connection failed: {err_msg}")
-                    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in err_msg:
-                        self.show_error_dialog("Host Key Verification Failed", err_msg)
+                    if not self._closing:
+                        self.set_status(f"Connection failed: {err_msg}")
+                        if "REMOTE HOST IDENTIFICATION HAS CHANGED" in err_msg:
+                            self.show_error_dialog("Host Key Verification Failed", err_msg)
                     return False
-
+        
                 GLib.idle_add(_on_connect_error)
-
+        
         threading.Thread(target=_connect_worker, daemon=True).start()
 
     def load_remote_directory(self, path):
@@ -2808,20 +2880,21 @@ class SFTPWindow(Gtk.Window):
         self.statusbar.push(self.context_id, message)
 
     def on_close(self, widget):
+        self._closing = True
         if self.local_monitor:
             self.local_monitor.cancel()
             self.local_monitor = None
         if self._local_refresh_timeout_id:
             GLib.source_remove(self._local_refresh_timeout_id)
-
+        
         if self.temp_dir_monitor:
             self.temp_dir_monitor.cancel()
             self.temp_dir_monitor = None
-
+        
         for timer_id in self.temp_upload_timers.values():
             GLib.source_remove(timer_id)
         self.temp_upload_timers.clear()
-
+        
         if self.temp_dir:
             try:
                 if os.path.exists(self.temp_dir):
@@ -2829,11 +2902,23 @@ class SFTPWindow(Gtk.Window):
             finally:
                 _ACTIVE_SFTP_TEMP_DIRS.discard(self.temp_dir)
                 self.temp_dir = None
-
+        
         if self.sftp:
-            self.sftp.close()
+            try:
+                self.sftp.close()
+            except Exception:
+                pass
         if self.transport:
-            self.transport.close()
+            try:
+                self.transport.close()
+            except Exception:
+                pass
+        for jt in reversed(self.jump_transports):
+            try:
+                jt.close()
+            except Exception:
+                pass
+        self.jump_transports.clear()
 
 if HAS_SECRET:
     SECRET_SCHEMA = Secret.Schema.new("org.scarpa.ConnectionManager",
@@ -5686,9 +5771,22 @@ class ScarpaConnectionManager(Gtk.Application):
         if not host or not user:
             return self._info("Server host and username are required.")
 
-        if not self.check_host_connection(host, port, timeout_seconds=3):
-            self.log(f"Launch cancelled (No connection to {host}:{port}).")
-            return
+        jumps_list = self._get_server_jump_hosts(cfg)
+        tunnel_proc = None
+        connect_host = host
+        connect_port = port
+
+        if jumps_list:
+            self.log(f"Starting SSH jump tunnel ({len(jumps_list)} hop(s)) for: {cfg['name']}")
+            local_port, tunnel_proc = self._start_jump_tunnel_and_wait(host, port, jumps_list)
+            if not local_port:
+                return
+            connect_host = "127.0.0.1"
+            connect_port = local_port
+        else:
+            if not self.check_host_connection(host, port, timeout_seconds=3):
+                self.log(f"Launch cancelled (No connection to {host}:{port}).")
+                return
 
         self.log(f"Launching SSH: {cfg['name']}")
 
@@ -5702,6 +5800,7 @@ class ScarpaConnectionManager(Gtk.Application):
             elif t in ("Local", "Remote"):
                 dest_host = (rule.get("dest_host") or "").strip()
                 if not dest_host or any(ch.isspace() for ch in dest_host):
+                    self._stop_jump_tunnel(tunnel_proc)
                     return self._info(f"Invalid forwarding destination host: {dest_host!r}")
                 if ":" in dest_host and not (dest_host.startswith("[") and dest_host.endswith("]")):
                     dest_host = f"[{dest_host}]"
@@ -5722,6 +5821,9 @@ class ScarpaConnectionManager(Gtk.Application):
             f"-oUserKnownHostsFile={safe_known_hosts}",
             "-oStrictHostKeyChecking=accept-new",
         ]
+        if jumps_list:
+            cmd_parts.append(f"-oHostKeyAlias={host}")
+
         if auth == "password":
             cmd_parts.extend([
                 "-oPubkeyAuthentication=no",
@@ -5734,15 +5836,16 @@ class ScarpaConnectionManager(Gtk.Application):
         if auth == "key_file" and cfg.get("key_file"):
             key_path = os.path.expanduser(cfg["key_file"])
             if not os.path.isfile(key_path):
+                self._stop_jump_tunnel(tunnel_proc)
                 return self._info(f"Private key file not found:\n{key_path}")
             cmd_parts.extend([
                 "-oIdentitiesOnly=yes",
                 "-i", key_path,
             ])
 
-        cmd_parts.extend(["-p", str(port), "--", f"{user}@{host}"])
+        cmd_parts.extend(["-p", str(connect_port), "--", f"{user}@{connect_host}"])
 
-        self._launch_expect(cmd_parts, cfg["name"], cfg)
+        self._launch_expect(cmd_parts, cfg["name"], cfg, tunnel_proc=tunnel_proc)
 
     def on_sftp(self, action, param):
         selection = self.tree.get_selection()
@@ -5769,9 +5872,22 @@ class ScarpaConnectionManager(Gtk.Application):
         if not host or not user:
             return self._info("Server host and username are required.")
 
-        if not self.check_host_connection(host, port, timeout_seconds=3):
-            self.log(f"Launch cancelled (No connection to {host}:{port}).")
-            return
+        jumps_list = self._get_server_jump_hosts(cfg)
+        tunnel_proc = None
+        connect_host = host
+        connect_port = port
+
+        if jumps_list:
+            self.log(f"Starting SFTP jump tunnel ({len(jumps_list)} hop(s)) for: {cfg['name']}")
+            local_port, tunnel_proc = self._start_jump_tunnel_and_wait(host, port, jumps_list)
+            if not local_port:
+                return
+            connect_host = "127.0.0.1"
+            connect_port = local_port
+        else:
+            if not self.check_host_connection(host, port, timeout_seconds=3):
+                self.log(f"Launch cancelled (No connection to {host}:{port}).")
+                return
 
         self.log(f"Launching SFTP: {cfg['name']}")
 
@@ -5790,6 +5906,8 @@ class ScarpaConnectionManager(Gtk.Application):
             "-oStrictHostKeyChecking=accept-new",
             "-oBatchMode=no",
         ]
+        if jumps_list:
+            cmd_parts.append(f"-oHostKeyAlias={host}")
 
         if auth == "password":
             cmd_parts.extend([
@@ -5799,15 +5917,16 @@ class ScarpaConnectionManager(Gtk.Application):
         elif auth == "key_file" and cfg.get("key_file"):
             key_path = os.path.expanduser(cfg["key_file"])
             if not os.path.isfile(key_path):
+                self._stop_jump_tunnel(tunnel_proc)
                 return self._info(f"Private key file not found:\n{key_path}")
             cmd_parts.extend([
                 "-oIdentitiesOnly=yes",
                 "-i", key_path,
             ])
 
-        cmd_parts.extend(["-P", str(port), "--", f"{user}@{host}"])
+        cmd_parts.extend(["-P", str(connect_port), "--", f"{user}@{connect_host}"])
 
-        self._launch_expect(cmd_parts, f"{cfg['name']} SFTP", cfg)
+        self._launch_expect(cmd_parts, f"{cfg['name']} SFTP", cfg, tunnel_proc=tunnel_proc)
 
     def on_tree_activate(self, treeview, path, column):
         """Native GTK handler for Double-Clicks"""
@@ -5854,14 +5973,20 @@ class ScarpaConnectionManager(Gtk.Application):
        
         host = cfg.get("host")
         port = int(cfg.get("port", 22))
-        if not self.check_host_connection(host, port, timeout_seconds=3):
-            self.log(f"Launch cancelled (No connection to {host}:{port}).")
-            return
+        jumps_list = self._get_server_jump_hosts(cfg)
+
+        if jumps_list:
+            first_hop = jumps_list[0]
+            if not self.check_host_connection(first_hop["host"], int(first_hop.get("port", 22)), timeout_seconds=3):
+                self.log(f"Launch cancelled (No connection to jump host {first_hop['host']}:{first_hop.get('port', 22)}).")
+                return
+        else:
+            if not self.check_host_connection(host, port, timeout_seconds=3):
+                self.log(f"Launch cancelled (No connection to {host}:{port}).")
+                return
         
         self.log(f"Launching Visual SFTP for: {cfg['name']}")
  
-        host = cfg.get("host")
-        port = cfg.get("port", 22)
         user = cfg.get("user")
         auth_method = cfg.get("auth_method", "password")
         password = cfg.get("password", "") if auth_method == "password" else None
@@ -5874,11 +5999,12 @@ class ScarpaConnectionManager(Gtk.Application):
                 port=port, 
                 username=user, 
                 password=password, 
-                private_key=key_file
+                private_key=key_file,
+                jump_hosts=jumps_list
             )
             sftp_window.show_all()
         except Exception as e:
-            self._info(f"Failed to launch SFTP GUI: {e}")
+            self._info(f"Failed to launch SFTP GUI: {e}")  
   
     def _launch_rdp_tunnel(self, host, port, jumps_list):
         """Starts an in-memory multi-hop SSH tunnel with zero temp files or CLI secrets."""
@@ -5992,6 +6118,53 @@ finally:
         )
         return local_port, tunnel_proc
 
+    def _stop_jump_tunnel(self, tunnel_proc):
+        if not tunnel_proc:
+            return
+        try:
+            if tunnel_proc.poll() is None:
+                tunnel_proc.terminate()
+                try:
+                    tunnel_proc.wait(timeout=2.0)
+                except Exception:
+                    tunnel_proc.kill()
+        except Exception:
+            pass
+
+    def _start_jump_tunnel_and_wait(self, target_host, target_port, jumps_list, timeout=20.0):
+        """Verify first hop, start multi-hop SSH tunnel, and wait until local_port accepts connections."""
+        first_hop = jumps_list[0]
+        first_host = first_hop["host"]
+        first_port = int(first_hop.get("port", 22))
+
+        if not self.check_host_connection(first_host, first_port, timeout_seconds=3):
+            self.log(f"Launch cancelled (No connection to jump host {first_host}:{first_port}).")
+            return None, None
+
+        local_port, tunnel_proc = self._launch_rdp_tunnel(target_host, target_port, jumps_list)
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if tunnel_proc.poll() is not None:
+                self._stop_jump_tunnel(tunnel_proc)
+                self._error(
+                    "Failed to establish the SSH jump host tunnel.\n\n"
+                    "Verify the jump host credentials, port, and reachability."
+                )
+                return None, None
+
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=0.25):
+                    return local_port, tunnel_proc
+            except OSError:
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                time.sleep(0.05)
+
+        self._stop_jump_tunnel(tunnel_proc)
+        self._error("Timed out waiting for the SSH jump host tunnel to connect.")
+        return None, None
+
     def on_rdp(self, action, param):
         if param is not None and isinstance(param, int):
             idx = param
@@ -6024,7 +6197,7 @@ finally:
         port = int(cfg.get("rdp_port", 3389))
         user = cfg.get("user", "")
         password = cfg.get("password", "")
-        jumps_list = cfg.get("rdp_jumps", [])
+        jumps_list = self._get_server_jump_hosts(cfg)
 
         print(f"Launching RDP session for: {cfg.get('name')}")
 
@@ -6509,7 +6682,7 @@ finally:
             self._error("This server configuration no longer exists.")
 
     # ── Generate & Launch Pexpect Script ──────────────────────────────────────
-    def _launch_expect(self, cmd_parts, title, cfg):
+    def _launch_expect(self, cmd_parts, title, cfg, tunnel_proc=None):
         # Accept either an argv list (preferred) or legacy command string
         if isinstance(cmd_parts, str):
             spawn_line = cmd_parts.strip()
@@ -6748,6 +6921,7 @@ if logger.f: logger.f.close()
             def on_child_exited(_terminal, _status):
                 if logging_stop_event:
                     logging_stop_event.set()
+                self._stop_jump_tunnel(tunnel_proc)
                 term_window.close()
 
             terminal.connect("child-exited", on_child_exited)
@@ -6777,6 +6951,7 @@ if logger.f: logger.f.close()
 
         except Exception as e:
             self._error(f"Failed to launch terminal: {e}")
+            self._stop_jump_tunnel(tunnel_proc)
             if logging_stop_event:
                 logging_stop_event.set()
             if raw_log_path and os.path.exists(raw_log_path):
@@ -7224,6 +7399,25 @@ if logger.f: logger.f.close()
             else:
                 self._error("Could not start the local help server to display the user guide.")
 
+    def _get_server_jump_hosts(self, server: dict) -> list[dict]:
+        raw_hops = server.get("jump_hosts")
+        if raw_hops is None and "rdp_jumps" in server:
+            raw_hops = server.get("rdp_jumps", [])
+
+        cleaned = []
+        for hop in raw_hops or []:
+            host = (hop.get("host") or "").strip()
+            if not host:
+                continue
+            cleaned.append({
+                "host": host,
+                "port": int(hop.get("port") or 22),
+                "user": (hop.get("user") or "").strip(),
+                "password": hop.get("password") or "",
+                "key_path": (hop.get("key_path") or "").strip(),
+            })
+        return cleaned
+
     def _open_server_dialog(self, cfg=None, idx=None, target_window=None, preselected_folder=None):
         is_edit = cfg is not None
     
@@ -7574,36 +7768,38 @@ if logger.f: logger.f.close()
             _toggle_idle(chk_idle)
             _toggle_cmd(chk_cmd)
 
-        # ──  Login Actions Tab ──────────────────────
-        seq_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=10)
+        # ── Login Actions Tab ───────────────────────────────────────────────
+        seq_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=10)
         nb.append_page(seq_page, Gtk.Label(label="Login Actions"))
-    
-        # ADDED 'int' to the store for the timeout value (expect, send, hide, timeout)
-        seq_store = Gtk.ListStore(str, str, bool, int)  
+
+        lbl_seq = Gtk.Label(label="<b>Login Actions</b>", use_markup=True)
+        lbl_seq.set_halign(Gtk.Align.START)
+        seq_page.pack_start(lbl_seq, False, False, 0)
+
+        # (expect, send, hide, timeout)
+        seq_store = Gtk.ListStore(str, str, bool, int)
         seq_view = Gtk.TreeView(model=seq_store)
         seq_view.set_grid_lines(Gtk.TreeViewGridLines.BOTH)
-    
+
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sw.set_hexpand(True); sw.set_vexpand(True)
+        sw.set_hexpand(True)
+        sw.set_vexpand(True)
         sw.add(seq_view)
         seq_page.pack_start(sw, True, True, 0)
-    
+
         def _exp_cell(col, renderer, model, it, data):
             renderer.set_property("text", model.get_value(it, 0))
-    
+
         def _snd_cell(col, renderer, model, it, data):
             txt  = model.get_value(it, 1)
             hide = model.get_value(it, 2)
             renderer.set_property("text", "*" * len(txt) if hide else txt)
 
-        # --- NEW: Formatter for the Timeout column ---
         def _time_cell(col, renderer, model, it, data):
             timeout = model.get_value(it, 3)
             renderer.set_property("text", f"{timeout}s")
-        # ---------------------------------------------
-    
-        # Added the Timeout column to the view loop
+
         for title, func, width in (("Expect", _exp_cell, 140), ("Send", _snd_cell, 140), ("Timeout", _time_cell, 70)):
             rnd = Gtk.CellRendererText()
             col = Gtk.TreeViewColumn(title, rnd)
@@ -7611,63 +7807,116 @@ if logger.f: logger.f.close()
             col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
             col.set_fixed_width(width)
             seq_view.append_column(col)
-    
+
         btn_box = Gtk.Box(spacing=6)
         btn_add  = Gtk.Button(label="Add")
         btn_edit = Gtk.Button(label="Edit")
         btn_del  = Gtk.Button(label="Delete")
         up_btn   = Gtk.Button(); up_btn.add(Gtk.Arrow(arrow_type=Gtk.ArrowType.UP, shadow_type=Gtk.ShadowType.NONE))
         dn_btn   = Gtk.Button(); dn_btn.add(Gtk.Arrow(arrow_type=Gtk.ArrowType.DOWN, shadow_type=Gtk.ShadowType.NONE))
-    
+
         btn_add.connect("clicked", lambda w: self._open_seq_editor(dlg, seq_store, None))
         btn_edit.connect("clicked", lambda w: self._edit_seq_selected(seq_view, seq_store, dlg))
         btn_del.connect("clicked", lambda w: self._delete_seq_selected(seq_view, seq_store))
         up_btn.connect("clicked", lambda w: self._move_seq_up(seq_view, seq_store))
         dn_btn.connect("clicked", lambda w: self._move_seq_down(seq_view, seq_store))
-    
+
         for b in (btn_add, btn_edit, btn_del, up_btn, dn_btn):
             btn_box.pack_start(b, False, False, 0)
         seq_page.pack_start(btn_box, False, False, 0)
-    
+
         if cfg:
-            # Grab the username to check against
             saved_user = cfg.get("user", "")
-            
             for step in cfg.get("auto_sequence", []):
                 exp_val = step["expect"]
-                
-                # --- YOUR BRILLIANT FIX (LOAD PHASE) ---
-                # If the backend has the hidden anchor, strip it out so the UI looks clean!
                 if exp_val in (f"{saved_user}$ ", f"{saved_user}# "):
                     exp_val = saved_user
-                # ---------------------------------------
-                
+
                 seq_store.append([
-                    exp_val, 
-                    step["send"], 
-                    step.get("hide", True), 
+                    exp_val,
+                    step["send"],
+                    step.get("hide", True),
                     step.get("timeout", 5)
                 ])
 
-        # ── Port Forwarding Tab ──────────────────────
-        fwd_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=10)
-        nb.append_page(fwd_page, Gtk.Label(label="Port Forwarding"))
-    
+        # ── Network Tab (SSH Jump Hosts + Port Forwarding) ──────────────────
+        net_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=10)
+        nb.append_page(net_page, Gtk.Label(label="Network"))
+
+        # --- Section 1: SSH Jump Hosts (Order: Top to Bottom) ---
+        lbl_jumps = Gtk.Label(label="<b>SSH Jump Hosts (Order: Top to Bottom)</b>", use_markup=True)
+        lbl_jumps.set_halign(Gtk.Align.START)
+        net_page.pack_start(lbl_jumps, False, False, 0)
+
+        rdp_jump_store = Gtk.ListStore(str, int, str, str)  # Host, Port, User, Password
+        rdp_jump_view = Gtk.TreeView(model=rdp_jump_store)
+        rdp_jump_view.set_grid_lines(Gtk.TreeViewGridLines.BOTH)
+
+        sw_jumps = Gtk.ScrolledWindow()
+        sw_jumps.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw_jumps.set_hexpand(True)
+        sw_jumps.set_vexpand(True)
+        sw_jumps.set_size_request(-1, 130)
+        sw_jumps.add(rdp_jump_view)
+        net_page.pack_start(sw_jumps, True, True, 0)
+
+        for i, title in enumerate(["Host", "Port", "User"]):
+            renderer = Gtk.CellRendererText()
+            col = Gtk.TreeViewColumn(title, renderer, text=i)
+            rdp_jump_view.append_column(col)
+
+        rnd_pw = Gtk.CellRendererText()
+        def _pw_cell(col, cell, model, it, data):
+            pw = model.get_value(it, 3)
+            cell.set_property("text", "*" * len(pw) if pw else "")
+        col_pw = Gtk.TreeViewColumn("Password", rnd_pw)
+        col_pw.set_cell_data_func(rnd_pw, _pw_cell)
+        rdp_jump_view.append_column(col_pw)
+
+        jump_btn_box = Gtk.Box(spacing=6)
+        btn_add_jump = Gtk.Button(label="Add")
+        btn_edit_jump = Gtk.Button(label="Edit")
+        btn_del_jump = Gtk.Button(label="Delete")
+        btn_up_jump = Gtk.Button(); btn_up_jump.add(Gtk.Arrow(arrow_type=Gtk.ArrowType.UP, shadow_type=Gtk.ShadowType.NONE))
+        btn_dn_jump = Gtk.Button(); btn_dn_jump.add(Gtk.Arrow(arrow_type=Gtk.ArrowType.DOWN, shadow_type=Gtk.ShadowType.NONE))
+
+        btn_add_jump.connect("clicked", lambda w: self._add_edit_jump_rule(dlg, rdp_jump_store))
+        btn_edit_jump.connect("clicked", lambda w: self._add_edit_jump_rule(dlg, rdp_jump_store, rdp_jump_view))
+        btn_del_jump.connect("clicked", lambda w: self._delete_selected_from_view(rdp_jump_view, rdp_jump_store))
+        btn_up_jump.connect("clicked", lambda w: self._move_seq_up(rdp_jump_view, rdp_jump_store))
+        btn_dn_jump.connect("clicked", lambda w: self._move_seq_down(rdp_jump_view, rdp_jump_store))
+
+        for b in [btn_add_jump, btn_edit_jump, btn_del_jump, btn_up_jump, btn_dn_jump]:
+            jump_btn_box.pack_start(b, False, False, 0)
+        net_page.pack_start(jump_btn_box, False, False, 0)
+
+        if cfg:
+            for j in self._get_server_jump_hosts(cfg):
+                rdp_jump_store.append([j["host"], j["port"], j["user"], j["password"]])
+
+        net_page.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+
+        # --- Section 2: Port Forwarding ---
+        lbl_pf = Gtk.Label(label="<b>Port Forwarding</b>", use_markup=True)
+        lbl_pf.set_halign(Gtk.Align.START)
+        net_page.pack_start(lbl_pf, False, False, 0)
         fwd_store = Gtk.ListStore(str, int, str, int, object)
         fwd_view = Gtk.TreeView(model=fwd_store)
         fwd_view.set_grid_lines(Gtk.TreeViewGridLines.BOTH)
-    
+
         sw_fwd = Gtk.ScrolledWindow()
         sw_fwd.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sw_fwd.set_hexpand(True); sw_fwd.set_vexpand(True)
+        sw_fwd.set_hexpand(True)
+        sw_fwd.set_vexpand(True)
+        sw_fwd.set_size_request(-1, 130)
         sw_fwd.add(fwd_view)
-        fwd_page.pack_start(sw_fwd, True, True, 0)
-    
+        net_page.pack_start(sw_fwd, True, True, 0)
+
         for i, title in enumerate(["Type", "Source Port", "Destination Host", "Destination Port"]):
             renderer = Gtk.CellRendererText()
             col = Gtk.TreeViewColumn(title, renderer, text=i)
             fwd_view.append_column(col)
-    
+
         fwd_btn_box = Gtk.Box(spacing=6)
         btn_add_fwd  = Gtk.Button(label="Add")
         btn_edit_fwd = Gtk.Button(label="Edit")
@@ -7675,12 +7924,12 @@ if logger.f: logger.f.close()
         fwd_btn_box.pack_start(btn_add_fwd,  False, False, 0)
         fwd_btn_box.pack_start(btn_edit_fwd, False, False, 0)
         fwd_btn_box.pack_start(btn_del_fwd,  False, False, 0)
-        fwd_page.pack_start(fwd_btn_box, False, False, 0)
-    
+        net_page.pack_start(fwd_btn_box, False, False, 0)
+
         btn_add_fwd.connect("clicked", lambda w: self._add_edit_forward_rule(dlg, fwd_store))
         btn_edit_fwd.connect("clicked", lambda w: self._add_edit_forward_rule(dlg, fwd_store, fwd_view))
         btn_del_fwd.connect("clicked", lambda w: self._delete_selected_from_view(fwd_view, fwd_store))
-    
+
         if cfg:
             for rule in cfg.get("port_forwards", []):
                 fwd_store.append([
@@ -7878,148 +8127,91 @@ if logger.f: logger.f.close()
         # ── RDP Tab ──────────────────────────────────────────────────────────
         rdp_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=12)
         nb.append_page(rdp_page, Gtk.Label(label="RDP"))
-        
+
         rdp_grid = Gtk.Grid(column_spacing=12, row_spacing=8)
         rdp_page.pack_start(rdp_grid, False, False, 0)
-        
+
         rdp_row = 0
-        
+
         # 1. Enable Checkbox
         chk_rdp_enable = Gtk.CheckButton(label="Enable RDP connection for this server")
         rdp_grid.attach(chk_rdp_enable, 0, rdp_row, 2, 1)
         rdp_row += 1
-        
+
         # 2. Port
         lbl_rdp_port = Gtk.Label(label="RDP Port:"); lbl_rdp_port.set_halign(Gtk.Align.START)
         en_rdp_port = Gtk.Entry(); en_rdp_port.set_text("3389")
         rdp_grid.attach(lbl_rdp_port, 0, rdp_row, 1, 1)
         rdp_grid.attach(en_rdp_port, 1, rdp_row, 1, 1)
         rdp_row += 1
-        
+
         # 3. Resolution
         lbl_rdp_res = Gtk.Label(label="Resolution:"); lbl_rdp_res.set_halign(Gtk.Align.START)
         cb_rdp_res = Gtk.ComboBoxText()
         for res in ["Dynamic", "Fullscreen", "1920x1080", "1280x720", "1024x768"]:
             cb_rdp_res.append_text(res)
-        cb_rdp_res.set_active(0) # Default to Dynamic
+        cb_rdp_res.set_active(0)  # Default to Dynamic
         rdp_grid.attach(lbl_rdp_res, 0, rdp_row, 1, 1)
         rdp_grid.attach(cb_rdp_res, 1, rdp_row, 1, 1)
         rdp_row += 1
-        
+
         # 4. Clipboard
         chk_rdp_clipboard = Gtk.CheckButton(label="Enable Clipboard Sharing (Copy/Paste)")
         chk_rdp_clipboard.set_active(True)
         rdp_grid.attach(chk_rdp_clipboard, 0, rdp_row, 2, 1)
         rdp_row += 1
-        
+
         # 5. Audio
         chk_rdp_audio = Gtk.CheckButton(label="Redirect Audio to Local Machine")
         rdp_grid.attach(chk_rdp_audio, 0, rdp_row, 2, 1)
         rdp_row += 1
-        
+
         # 6. Ignore Certificates
         chk_rdp_cert = Gtk.CheckButton(label="Ignore Certificate Warnings")
         chk_rdp_cert.set_active(True)
         rdp_grid.attach(chk_rdp_cert, 0, rdp_row, 2, 1)
         rdp_row += 1
-        
+
         # 7. Share Local Drive
         chk_rdp_drive = Gtk.CheckButton(label="Share local folder/drive")
-        
+
         rdp_folder_chooser = Gtk.FileChooserButton(
             title="Select Folder to Share",
             action=Gtk.FileChooserAction.SELECT_FOLDER
         )
-        # Default to home directory if it's a new server
         rdp_folder_chooser.set_current_folder(os.environ.get('SNAP_REAL_HOME', os.path.expanduser('~')))
-        
-        # Link them together so the chooser grays out if the checkbox is off
+
         rdp_folder_chooser.set_sensitive(False)
         chk_rdp_drive.connect(
-            "toggled", 
+            "toggled",
             lambda btn: rdp_folder_chooser.set_sensitive(btn.get_active())
         )
 
         rdp_grid.attach(chk_rdp_drive, 0, rdp_row, 1, 1)
         rdp_grid.attach(rdp_folder_chooser, 1, rdp_row, 1, 1)
         rdp_row += 1
-        
-        # 8. SSH Jump Hosts (Order matters: Top to Bottom!)
-        lbl_rdp_jumps = Gtk.Label(label="<b>SSH Jump Hosts (Order: Top to Bottom)</b>", use_markup=True)
-        lbl_rdp_jumps.set_halign(Gtk.Align.START)
-        rdp_grid.attach(lbl_rdp_jumps, 0, rdp_row, 2, 1)
-        rdp_row += 1
-
-        rdp_jump_store = Gtk.ListStore(str, int, str, str) # Host, Port, User, Password
-        rdp_jump_view = Gtk.TreeView(model=rdp_jump_store)
-        rdp_jump_view.set_grid_lines(Gtk.TreeViewGridLines.BOTH)
-
-        sw_jumps = Gtk.ScrolledWindow()
-        sw_jumps.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sw_jumps.set_size_request(-1, 120)
-        sw_jumps.add(rdp_jump_view)
-        rdp_grid.attach(sw_jumps, 0, rdp_row, 2, 1)
-        rdp_row += 1
-
-        for i, title in enumerate(["Host", "Port", "User"]):
-            renderer = Gtk.CellRendererText()
-            col = Gtk.TreeViewColumn(title, renderer, text=i)
-            rdp_jump_view.append_column(col)
-
-        # Hidden Password column
-        rnd_pw = Gtk.CellRendererText()
-        def _pw_cell(col, cell, model, it, data):
-            pw = model.get_value(it, 3)
-            cell.set_property("text", "*" * len(pw) if pw else "")
-        col_pw = Gtk.TreeViewColumn("Password", rnd_pw)
-        col_pw.set_cell_data_func(rnd_pw, _pw_cell)
-        rdp_jump_view.append_column(col_pw)
-
-        jump_btn_box = Gtk.Box(spacing=6)
-        btn_add_jump = Gtk.Button(label="Add")
-        btn_edit_jump = Gtk.Button(label="Edit")
-        btn_del_jump = Gtk.Button(label="Delete")
-        btn_up_jump = Gtk.Button(); btn_up_jump.add(Gtk.Arrow(arrow_type=Gtk.ArrowType.UP, shadow_type=Gtk.ShadowType.NONE))
-        btn_dn_jump = Gtk.Button(); btn_dn_jump.add(Gtk.Arrow(arrow_type=Gtk.ArrowType.DOWN, shadow_type=Gtk.ShadowType.NONE))
-
-        btn_add_jump.connect("clicked", lambda w: self._add_edit_jump_rule(dlg, rdp_jump_store))
-        btn_edit_jump.connect("clicked", lambda w: self._add_edit_jump_rule(dlg, rdp_jump_store, rdp_jump_view))
-        btn_del_jump.connect("clicked", lambda w: self._delete_selected_from_view(rdp_jump_view, rdp_jump_store))
-        btn_up_jump.connect("clicked", lambda w: self._move_seq_up(rdp_jump_view, rdp_jump_store))
-        btn_dn_jump.connect("clicked", lambda w: self._move_seq_down(rdp_jump_view, rdp_jump_store))
-
-        for b in [btn_add_jump, btn_edit_jump, btn_del_jump, btn_up_jump, btn_dn_jump]:
-            jump_btn_box.pack_start(b, False, False, 0)
-        rdp_grid.attach(jump_btn_box, 0, rdp_row, 2, 1)
-        rdp_row += 1
 
         # --- Pre-fill when editing ---
         if cfg:
             chk_rdp_enable.set_active(cfg.get("rdp_enabled", False))
             en_rdp_port.set_text(str(cfg.get("rdp_port", 3389)))
-            
+
             saved_res = cfg.get("rdp_res", "Dynamic")
             try:
                 cb_rdp_res.set_active(["Dynamic", "Fullscreen", "1920x1080", "1280x720", "1024x768"].index(saved_res))
             except ValueError:
                 cb_rdp_res.set_active(0)
-                
+
             chk_rdp_clipboard.set_active(cfg.get("rdp_clipboard", True))
             chk_rdp_audio.set_active(cfg.get("rdp_audio", False))
             chk_rdp_cert.set_active(cfg.get("rdp_cert_ignore", True))
             chk_rdp_drive.set_active(cfg.get("rdp_drive", False))
-            
+
             saved_folder = cfg.get("rdp_drive_path")
             if saved_folder and os.path.exists(saved_folder):
                 rdp_folder_chooser.set_filename(saved_folder)
             rdp_folder_chooser.set_sensitive(cfg.get("rdp_drive", False))
-            
-            # Load stored jumps
-            jumps = cfg.get("rdp_jumps", [])
-            if isinstance(jumps, list):
-                for j in jumps:
-                    rdp_jump_store.append([j.get("host",""), int(j.get("port",22)), j.get("user",""), j.get("password","")])
-            
+
         # ── Dynamic Greying Out Logic ──
         def update_rdp_sensitivity(*args):
             is_enabled = chk_rdp_enable.get_active()
@@ -8030,9 +8222,6 @@ if logger.f: logger.f.close()
             chk_rdp_cert.set_sensitive(is_enabled)
             chk_rdp_drive.set_sensitive(is_enabled)
             rdp_folder_chooser.set_sensitive(is_enabled and chk_rdp_drive.get_active())
-            rdp_jump_view.set_sensitive(is_enabled)
-            for btn in [btn_add_jump, btn_edit_jump, btn_del_jump, btn_up_jump, btn_dn_jump]:
-                btn.set_sensitive(is_enabled)
 
         chk_rdp_enable.connect("toggled", update_rdp_sensitivity)
         update_rdp_sensitivity()
@@ -8095,6 +8284,7 @@ if logger.f: logger.f.close()
                 "rdp_drive":       chk_rdp_drive.get_active(),
                 "rdp_drive_path":  rdp_folder_chooser.get_filename(),
                 "rdp_jumps":       [],
+                "jump_hosts":      [],
                 "auth_method":  "password" if auth_pw.get_active() else "key_file",
                 "password":     pw_entry.get_text().strip(),
                 "key_file":     key_entry.get_text().strip(),
@@ -8152,7 +8342,7 @@ if logger.f: logger.f.close()
                     })
            
             for i in range(len(rdp_jump_store)):
-                result["rdp_jumps"].append({
+                result["jump_hosts"].append({
                     "host": rdp_jump_store[i][0],
                     "port": rdp_jump_store[i][1],
                     "user": rdp_jump_store[i][2],
