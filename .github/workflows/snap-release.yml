@@ -1,37 +1,21 @@
-name: Build and Publish Snap
+- name: Build Snap
+     uses: snapcore/action-build@v1
+     id: build
+     timeout-minutes: 15
+     with:
+       snapcraft-channel: 8.x/stable
+       snapcraft-args: "pack --verbosity=debug"
 
-# This workflow triggers ONLY when you push a tag starting with "v" (e.g., v1.2.22)
-on:
-  push:
-    tags:
-      - '*' # Change to 'v*' if you want to trigger only on v-prefixed tags
-
-jobs:
-  publish-snap:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      # 1. Grab your code from GitHub
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      # 2. Build the Snap using Canonical's official builder
-      - name: Build Snap
-        uses: snapcore/action-build@v1
-        id: build
-        timeout-minutes: 20
-        with:
-          # Temporary for diagnosing the hang; remove once resolved
-          # (craft-actions drops snapcraft-args and enables debug logging by default)
-          snapcraft-args: "-v"
-          # Uncomment only if the re-run hangs again to rule out Snapcraft 9.3.0:
-          # snapcraft-channel: 8.x/stable
-
-      # 3. Upload and release it to the stable channel
-      - name: Publish Snap to Store
-        uses: snapcore/action-publish@v1
-        env:
-          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-        with:
-          snap: ${{ steps.build.outputs.snap }}
-          release: stable
+   - name: Dump Snapcraft and LXD logs on failure
+     if: failure()
+     run: |
+       echo "=== Host snapcraft log ==="
+       tail -n 150 /home/runner/.local/state/snapcraft/log/snapcraft-*.log 2>/dev/null || true
+       echo "=== LXD container snap status and log ==="
+       INSTANCE=$(sudo lxc --project snapcraft list --format csv -c n 2>/dev/null | head -n 1 || true)
+       if [ -n "$INSTANCE" ]; then
+         sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- snap changes || true
+         sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- tail -n 150 /tmp/snapcraft.log || true
+       else
+         sudo lxc list || true
+       fi
