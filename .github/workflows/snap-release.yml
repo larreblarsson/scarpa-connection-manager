@@ -1,21 +1,49 @@
-- name: Build Snap
-     uses: snapcore/action-build@v1
-     id: build
-     timeout-minutes: 15
-     with:
-       snapcraft-channel: 8.x/stable
-       snapcraft-args: "pack --verbosity=debug"
+name: Build and Publish Snap
 
-   - name: Dump Snapcraft and LXD logs on failure
-     if: failure()
-     run: |
-       echo "=== Host snapcraft log ==="
-       tail -n 150 /home/runner/.local/state/snapcraft/log/snapcraft-*.log 2>/dev/null || true
-       echo "=== LXD container snap status and log ==="
-       INSTANCE=$(sudo lxc --project snapcraft list --format csv -c n 2>/dev/null | head -n 1 || true)
-       if [ -n "$INSTANCE" ]; then
-         sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- snap changes || true
-         sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- tail -n 150 /tmp/snapcraft.log || true
-       else
-         sudo lxc list || true
-       fi
+# This workflow triggers on pushed tags (change '*' to 'v*' for v-prefixed tags only)
+on:
+  push:
+    tags:
+      - '*'
+
+jobs:
+  publish-snap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      # 1. Grab your code from GitHub
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. Build the Snap using Canonical's official builder
+      - name: Build Snap
+        uses: snapcore/action-build@v1
+        id: build
+        timeout-minutes: 15
+        with:
+          snapcraft-channel: 8.x/stable
+          snapcraft-args: "pack --verbosity=debug"
+
+      # 3. Dump hidden Snapcraft / LXD logs if the build fails or times out
+      - name: Dump Snapcraft and LXD logs on failure
+        if: failure()
+        run: |
+          echo "=== Host snapcraft log ==="
+          tail -n 150 /home/runner/.local/state/snapcraft/log/snapcraft-*.log 2>/dev/null || true
+          echo "=== LXD container snap status and log ==="
+          INSTANCE=$(sudo lxc --project snapcraft list --format csv -c n 2>/dev/null | head -n 1 || true)
+          if [ -n "$INSTANCE" ]; then
+            sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- snap changes || true
+            sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- tail -n 150 /tmp/snapcraft.log || true
+          else
+            sudo lxc list || true
+          fi
+
+      # 4. Upload and release it to the stable channel
+      - name: Publish Snap to Store
+        uses: snapcore/action-publish@v1
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        with:
+          snap: ${{ steps.build.outputs.snap }}
+          release: stable
