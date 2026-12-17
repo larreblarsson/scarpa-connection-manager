@@ -1,6 +1,6 @@
 name: Build and Publish Snap
 
-# This workflow triggers on pushed tags (change '*' to 'v*' for v-prefixed tags only)
+# Triggers on pushed tags (change '*' to 'v*' for v-prefixed tags only)
 on:
   push:
     tags:
@@ -8,36 +8,36 @@ on:
 
 jobs:
   publish-snap:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       # 1. Grab your code from GitHub
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 2. Build the Snap using Canonical's official builder
+      # 2. Build directly on the runner (skips LXD install and container setup)
       - name: Build Snap
-        uses: snapcore/action-build@v1
         id: build
         timeout-minutes: 15
-        with:
-          snapcraft-channel: 8.x/stable
-          snapcraft-args: "pack --verbosity=debug"
+        run: |
+          sudo snap wait system seed.loaded
+          sudo snap install snapcraft --classic --channel=8.x/stable
+          sudo snapcraft pack --destructive-mode --verbosity=debug
+          SNAP_FILE=$(ls -1t *.snap | head -n 1)
+          test -n "$SNAP_FILE"
+          sudo chown "$(id -u):$(id -g)" "$SNAP_FILE"
+          echo "snap=${SNAP_FILE}" >> "$GITHUB_OUTPUT"
 
-      # 3. Dump hidden Snapcraft / LXD logs if the build fails or times out
-      - name: Dump Snapcraft and LXD logs on failure
+      # 3. Capture host snapd/snapcraft diagnostics if the build fails or times out
+      - name: Dump snapd and Snapcraft logs on failure
         if: failure()
         run: |
-          echo "=== Host snapcraft log ==="
-          tail -n 150 /home/runner/.local/state/snapcraft/log/snapcraft-*.log 2>/dev/null || true
-          echo "=== LXD container snap status and log ==="
-          INSTANCE=$(sudo lxc --project snapcraft list --format csv -c n 2>/dev/null | head -n 1 || true)
-          if [ -n "$INSTANCE" ]; then
-            sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- snap changes || true
-            sudo timeout 15 lxc --project snapcraft exec "$INSTANCE" -- tail -n 150 /tmp/snapcraft.log || true
-          else
-            sudo lxc list || true
-          fi
+          echo "=== snap changes ==="
+          sudo snap changes || true
+          echo "=== snapd journal ==="
+          sudo journalctl -u snapd --no-pager -n 60 || true
+          echo "=== snapcraft log ==="
+          sudo sh -c 'tail -n 100 /root/.local/state/snapcraft/log/snapcraft-*.log 2>/dev/null || true'
 
       # 4. Upload and release it to the stable channel
       - name: Publish Snap to Store
