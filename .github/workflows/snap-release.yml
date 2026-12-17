@@ -4,11 +4,12 @@ name: Build and Publish Snap
 on:
   push:
     tags:
-      - '*'
+      - '*' # Change to 'v*' if you want to trigger only on v-prefixed tags
 
 jobs:
   publish-snap:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       # 1. Grab your code from GitHub
       - name: Checkout code
@@ -18,6 +19,13 @@ jobs:
       - name: Build Snap
         uses: snapcore/action-build@v1
         id: build
+        timeout-minutes: 20
+        with:
+          # Temporary for diagnosing the hang; remove once resolved
+          # (craft-actions drops snapcraft-args and enables debug logging by default)
+          snapcraft-args: "-v"
+          # Uncomment only if the re-run hangs again to rule out Snapcraft 9.3.0:
+          # snapcraft-channel: 8.x/stable
 
       # 3. Upload and release it to the stable channel
       - name: Publish Snap to Store
