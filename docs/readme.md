@@ -26,7 +26,7 @@
 ---
 
 ## 1. Introduction
-Scarpa Connection Manager is a secure GTK3-based desktop application for managing and launching SSH and SFTP connections. It organizes server configurations into folders, automates complex login sequences, and supports advanced port forwarding. 
+Scarpa Connection Manager is a secure GTK3-based desktop application for managing and launching SSH, SFTP, and RDP connections. It organizes server configurations into folders, automates complex login sequences, and supports advanced port forwarding and multi-hop SSH jump hosts.
 Sensitive data is heavily protected using a robust GnuPG-based local encryption system.
 
 ---
@@ -43,12 +43,14 @@ Sensitive data is heavily protected using a robust GnuPG-based local encryption 
 * **Natural Sorting:** Alphanumeric sorting ensures `server10` correctly appears after `server9`.
 
 ### 2.2 Connection & Automation
-* **Multi-Protocol:** Direct access to standard SSH interactive terminals, CLI SFTP sessions, and full Windows RDP desktop environments.
-* **Remote Desktop (RDP):** Native integration for Windows servers including clipboard sharing, audio redirection, dynamic resolution, and local home folder sharing.
+* **Multi-Protocol:** Direct access to standard SSH interactive terminals, CLI SFTP sessions, Visual SFTP GUI, and full Windows RDP desktop environments.
+* **Remote Desktop (RDP):** Native integration for Windows servers including clipboard sharing, audio redirection, dynamic resolution, and local folder/drive sharing.
 * **Embedded VTE Terminal:** Features smart copy/paste, context menus, and auto-resize syncing with the remote host.
 * **Authentication Options:** Securely authenticate via standard passwords or Private Key files (e.g., RSA/ED25519).
-* **Automated Login Sequences:** Build robust Expect/Send steps to automate jump-servers or secondary prompts (passwords can be visually hidden as dots in the UI).
-* **Advanced Port Forwarding & Tunnels:** Visually configure Local (-L), Remote (-R), and Dynamic (-D) SOCKS proxies, plus multi-hop SSH Jump Hosts for securely routing RDP traffic.
+* **Automated Login Sequences:** Build robust Expect/Send steps in the dedicated **Login Actions** tab to automate secondary prompts (passwords can be visually hidden as dots in the UI).
+* **Network Tab (SSH Jump Hosts & Port Forwarding):** Unified routing configuration for each server:
+  * **SSH Jump Hosts:** Define multi-hop bastion chains (executed strictly top-to-bottom) to securely tunnel **SSH**, **SFTP (CLI & GUI)**, and **RDP** connections through one or more intermediate SSH servers.
+  * **Port Forwarding:** Visually configure Local (`-L`), Remote (`-R`), and Dynamic (`-D`) SOCKS proxies.
 
 ### 2.3 Data Management & Logging
 * **GUI Log Pane:** Real-time feedback on application events, transfers, and connection statuses at the bottom of the main window.

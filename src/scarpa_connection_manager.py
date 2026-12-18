@@ -7843,8 +7843,8 @@ if logger.f: logger.f.close()
         net_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=10)
         nb.append_page(net_page, Gtk.Label(label="Network"))
 
-        # --- Section 1: SSH Jump Hosts (Order: Top to Bottom) ---
-        lbl_jumps = Gtk.Label(label="<b>SSH Jump Hosts (Order: Top to Bottom)</b>", use_markup=True)
+        # --- Section 1: SSH Jump Hosts ---
+        lbl_jumps = Gtk.Label(label="<b>SSH Jump Hosts</b>", use_markup=True)
         lbl_jumps.set_halign(Gtk.Align.START)
         net_page.pack_start(lbl_jumps, False, False, 0)
 

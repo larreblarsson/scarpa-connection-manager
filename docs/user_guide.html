@@ -111,7 +111,7 @@
                             <li><a href="#auth-tab">2.1.2 Auth Tab</a></li>
                             <li><a href="#terminal-tab">2.1.3 Terminal Tab</a></li>
                             <li><a href="#login-actions-tab">2.1.4 Login Actions Tab</a></li>
-                            <li><a href="#port-forwarding-tab">2.1.5 Port Forwarding Tab</a></li>
+                            <li><a href="#network-tab">2.1.5 Networks Tab</a></li>
                             <li><a href="#appearance-tab">2.1.6 Appearance Tab</a></li>
                             <li><a href="#rdp-tab">2.1.7 RDP Tab</a></li>
                             
@@ -159,7 +159,6 @@
 			<li><a href="#installation">9. Installation & Troubleshooting</a></li>
         </ul>
     </div>
-<section id="installation">,
 
     <section id="first-launch">
         <h2>1. First Launch & Security</h2>
@@ -275,26 +274,60 @@
         </div>
 		
         <p><strong>Security Tip:</strong> If your "Send String" is a static secondary password or PIN, check the <strong>Hide Send Input</strong> box. This will replace your text with dots on the screen so no one looking over your shoulder can read it. Just like your main server passwords, this hidden string is securely encrypted in your local database.</p>
-		<h4 id="port-forwarding-tab">2.1.5 Port Forwarding Tab</h4>
-        <p>SSH tunneling is an incredibly powerful feature, but remembering the exact command-line flags can be tedious. The <strong>Port Forwarding</strong> tab allows you to configure these tunnels visually. Any active rules you enable here will automatically establish the moment you connect to the server.</p>
+		<h4 id="network-tab">2.1.5 Networks Tab</h4>
+        <p>The <strong>Network</strong> tab brings all routing and tunneling options together in one place, combining <strong>SSH Jump Hosts</strong> and <strong>Port Forwarding</strong> rules for the selected server.</p>
 
         <div class="screenshot-container">
-            <img src="PortFowardingTab.png" alt="Port Forwarding Tab">
-            <div class="screenshot-caption">The main Port Forwarding tab showing a configured Local rule.</div>
+            <img src="NetworksTab.png" alt="Network Tab">
+            <div class="screenshot-caption">The Network tab containing both SSH Jump Hosts and Port Forwarding configurations.</div>
         </div>
 
-        <h5 style="color: var(--primary-color); font-size: 1.1em; margin-top: 1.5em;">Adding a Forwarding Rule</h5>
-        <p>Click the <strong>Add Rule</strong> button to open the configuration dialog. From here, you can define exactly how traffic should be routed.</p>
+        <h5 style="color: var(--primary-color); font-size: 1.1em; margin-top: 1.5em;">SSH Jump Hosts</h5>
+        <p>If your target server is not directly accessible from your local network (for example, when it sits behind a firewall or bastion host), you can use <strong>SSH Jump Hosts</strong> to securely tunnel your <strong>SSH</strong>, <strong>SFTP (CLI &amp; GUI)</strong>, and <strong>RDP</strong> connections through one or more intermediate SSH servers.</p>
+
+        <p>Click the <strong>Add</strong> button under <strong>SSH Jump Hosts</strong> to open the <strong>Add Jump Host</strong> dialog, or select an existing entry and click <strong>Edit</strong> to modify it.</p>
 
         <div class="screenshot-container">
-            <img src="PortForwardingAddRule.png" alt="Add Port Forwarding Rule">
+            <img src="NetworkAddJumpServer.png" alt="Add Jump Host Dialog">
+            <div class="screenshot-caption">Adding a new SSH Jump Host in the Network tab.</div>
+        </div>
+
+        <p>Each jump host entry includes the following settings:</p>
+        <ul>
+            <li><strong>Host:</strong> The IP address or hostname of the intermediate SSH jump server.</li>
+            <li><strong>Port:</strong> The SSH port on the jump host (defaults to 22).</li>
+            <li><strong>User:</strong> The username used to authenticate with the jump host.</li>
+            <li><strong>Password:</strong> The password for the jump host. Click the eye icon on the right to show or hide the password while typing. Once saved, it is securely encrypted with your Master Passphrase.</li>
+        </ul>
+
+        <ul>
+            <li><strong>Managing the Chain:</strong> Use the <strong>Add</strong>, <strong>Edit</strong>, and <strong>Delete</strong> buttons to define the SSH servers required to reach your final destination.</li>
+            <li><strong>Order Matters:</strong> The connection sequence executes strictly from <strong>Top to Bottom</strong>. Ensure your chain is ordered correctly using the <strong>Up</strong> and <strong>Down</strong> arrow buttons.</li>
+        </ul>
+
+        <div class="note-box">
+            <strong>Behind the Scenes:</strong> Scarpa automatically builds the multi-hop SSH proxy tunnel in the background, negotiates all required passwords across the chain, routes your SSH, SFTP (CLI &amp; GUI), or RDP session securely over the tunnel, and safely tears the tunnel down when you close the session window.
+        </div>
+
+        <h5 style="color: var(--primary-color); font-size: 1.1em; margin-top: 1.5em;">Port Forwarding</h5>
+        <p>SSH tunneling is an incredibly powerful feature, but remembering the exact command-line flags can be tedious. The <strong>Port Forwarding</strong> section allows you to configure these tunnels visually. Any active rules you enable here will automatically establish the moment you connect to the server.</p>
+
+        <div class="screenshot-container">
+            <img src="NetwokPortFowardingTab.png" alt="Port Forwarding Configuration">
+            <div class="screenshot-caption">Port Forwarding showing a configured Local rule.</div>
+        </div>
+
+        <p>Click the <strong>Add</strong> button under <strong>Port Forwarding</strong> to open the <strong>Add Forwarding Rule</strong> dialog. From here, you can define exactly how traffic should be routed.</p>
+
+        <div class="screenshot-container">
+            <img src="NetworkPortForwardingAddRule.png" alt="Add Port Forwarding Rule">
             <div class="screenshot-caption">Configuring a new Port Forwarding rule.</div>
         </div>
         
         <p>The most important decision when creating a rule is selecting the correct <strong>Type</strong> from the dropdown menu:</p>
         
         <div class="screenshot-container">
-            <img src="PortForwardingRulesTypes.png" alt="Port Forwarding Rule Types">
+            <img src="NetworkPortForwardingRulesTypes.png" alt="Port Forwarding Rule Types">
             <div class="screenshot-caption">Choosing between Local, Remote, and Dynamic forwarding.</div>
         </div>
 
@@ -342,11 +375,11 @@
         </div>
         
         <h4 id="rdp-tab">2.1.7 RDP Tab</h4>
-        <p>The <strong>RDP</strong> tab enables you to configure Remote Desktop Protocol settings, which is essential if you are connecting to Windows servers or desktop environments. This tab also includes advanced SSH tunneling capabilities for reaching RDP servers hidden behind strict firewalls.</p>
+        <p>The <strong>RDP</strong> tab enables you to configure Remote Desktop Protocol settings, which is essential if you are connecting to Windows servers or desktop environments. If your target RDP server sits behind a firewall or bastion host, configure your SSH jump chain in the <a href="#network-tab">Networks tab</a>.</p>
 
         <div class="screenshot-container">
             <img src="RDPTab.png" alt="RDP Tab Dialog">
-            <div class="screenshot-caption">Configuring Remote Desktop (RDP) settings and SSH Jump chains.</div>
+            <div class="screenshot-caption">Configuring Remote Desktop (RDP) settings.</div>
         </div>
 
         <p>Here is a breakdown of the available RDP configuration options:</p>
@@ -357,20 +390,8 @@
             <li><strong>Enable Clipboard Sharing (Copy/Paste):</strong> Seamlessly share copied text and files between your local machine and the remote desktop environment.</li>
             <li><strong>Redirect Audio to Local Machine:</strong> When enabled, sound generated on the remote machine will be routed and played through your local computer's speakers.</li>
             <li><strong>Ignore Certificate Warnings:</strong> Bypasses security warnings commonly caused by self-signed RDP certificates on internal networks.</li>
-            <li><strong>Share Local Home Folder:</strong> Securely maps your local machine's home directory so it appears as a readable/writable networked drive inside the remote Windows session.</li>
+            <li><strong>Share local folder/drive:</strong> Securely maps a selected local folder so it appears as a readable/writable networked drive inside the remote Windows session.</li>
         </ul>
-
-        <h5 style="color: var(--primary-color); font-size: 1.1em; margin-top: 1.5em;">SSH Jump Hosts</h5>
-        <p>If your target RDP server is not directly accessible from your local network, you can use the <strong>SSH Jump Hosts</strong> feature to securely tunnel your RDP traffic through one or more intermediate SSH servers.</p>
-
-        <ul>
-            <li><strong>Managing the Chain:</strong> Use the Add, Edit, and Delete buttons to define the SSH servers required to reach your final destination.</li>
-            <li><strong>Order Matters:</strong> The connection sequence executes strictly from <strong>Top to Bottom</strong>. Ensure your chain is ordered correctly using the Up and Down arrow buttons.</li>
-        </ul>
-        
-        <div class="note-box">
-            <strong>Behind the Scenes:</strong> Scarpa automatically builds the complex SSH proxy tunnel in the background, negotiates all required passwords across multiple hops, routes the RDP session securely over the tunnel, and safely tears the tunnel down the moment you close the RDP window.
-        </div>
 	</section>
 
     <section id="organizing">
