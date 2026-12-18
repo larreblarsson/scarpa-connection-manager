@@ -1,0 +1,19 @@
+Package: scarpa-connection-manager
+Architecture: all
+Version: 1.2.24-20
+Priority: optional
+Section: net
+Maintainer: Tomas Larsson <larre.b.larsson@gmail.com>
+Installed-Size: 6592
+Depends: python3, python3-gi, gir1.2-gtk-3.0, gir1.2-vte-2.91, python3-paramiko, python3-pexpect, gnupg, openssh-client, freerdp3-x11 | freerdp2-x11, adb, scrcpy
+Filename: pool/scarpa-connection-manager_1.2.24-20_all.deb
+Size: 5255032
+MD5sum: afa646e4e89289147e34ac25c81e6645
+SHA1: 21bb41940aa2f8cf6d72394d3ee89e892b9844ff
+SHA256: a90219373b2ac25f530dbcfa4ac57dab5f11dcaf9d4edb8499eda00491b43f97
+SHA512: a83b649e18b9d5c0cc4f3d08852f0765828180b6d312db085ff699c27ca4c2dd051380ca14a2b36ad16047e8c55a7233306c335f20320347333707cdfb54202f
+Homepage: https://github.com/larreblarsson/SCARPA_Connection_Manager
+Description: SCARPA Connection Manager
+ A GTK-based SSH/SFTP manager that provides a user-friendly interface
+ for managing connections. Includes terminal integration and file transfer.
+

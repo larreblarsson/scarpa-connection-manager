@@ -1,0 +1,31 @@
+Architectures: amd64 all
+Codename: stable
+Date: Fri, 18 Dec 2026 09:32:06 +0000
+Description: Scarpa Connection Manager Repository
+Label: Scarpa Connection Manager
+Origin: Tomas Larsson
+Suite: stable
+MD5Sum:
+ 70bd39d35667f7a9ce2d56e1581b8a96              199 Release
+ 7046d9a6e2376f0ff52e123c42cb05db              967 main/binary-all/Packages
+ 4b5f6d2a196ddd26646da7e69f563849              648 main/binary-all/Packages.gz
+ 7046d9a6e2376f0ff52e123c42cb05db              967 main/binary-amd64/Packages
+ 4b5f6d2a196ddd26646da7e69f563849              648 main/binary-amd64/Packages.gz
+SHA1:
+ da675b98c7de4f3eedac38d1150a4d58496cb7b0              199 Release
+ c14493e625cfd7d15f57dbeb1f6d80ad5d921333              967 main/binary-all/Packages
+ c97797145ee2a860d61119c5aded090a89d47010              648 main/binary-all/Packages.gz
+ c14493e625cfd7d15f57dbeb1f6d80ad5d921333              967 main/binary-amd64/Packages
+ c97797145ee2a860d61119c5aded090a89d47010              648 main/binary-amd64/Packages.gz
+SHA256:
+ 41093388dcc6545cb7f1619e0f99e158fda4bb4a8de41e8766a11d43964e6a04              199 Release
+ f9a37d06e9bd9f07560d7d9309caabc747abe2b268567f6dd4fea8665fab0fca              967 main/binary-all/Packages
+ 135bfd718c5403394e7dc04d8c525f86b19cafa39cd6a6fd6b313986afb8ab92              648 main/binary-all/Packages.gz
+ f9a37d06e9bd9f07560d7d9309caabc747abe2b268567f6dd4fea8665fab0fca              967 main/binary-amd64/Packages
+ 135bfd718c5403394e7dc04d8c525f86b19cafa39cd6a6fd6b313986afb8ab92              648 main/binary-amd64/Packages.gz
+SHA512:
+ 65a249a18b3d82931fe137d57db1f52eac2e3e3f5267073bb32de26a56bae26e20c8efdad98954052a58aabf204b127f43a26d7010c829d9e20c2db3985f18f4              199 Release
+ cd719a074be8d126627984e89d2ce0ec5ef60b3010cd94bd78f3601322ed22d4e108db37eaa5614044272e656fec5185d114eab17f31bf9cc07aa8665f5ebef4              967 main/binary-all/Packages
+ f1d028c6cf40a501c87c1cd711bf517eb4a029561bbce53a7cc7dd4b542c3fd306c190164f483c727f764a2dfc4fecfb866fcdc830dc2c06f5eabb42724b1742              648 main/binary-all/Packages.gz
+ cd719a074be8d126627984e89d2ce0ec5ef60b3010cd94bd78f3601322ed22d4e108db37eaa5614044272e656fec5185d114eab17f31bf9cc07aa8665f5ebef4              967 main/binary-amd64/Packages
+ f1d028c6cf40a501c87c1cd711bf517eb4a029561bbce53a7cc7dd4b542c3fd306c190164f483c727f764a2dfc4fecfb866fcdc830dc2c06f5eabb42724b1742              648 main/binary-amd64/Packages.gz
