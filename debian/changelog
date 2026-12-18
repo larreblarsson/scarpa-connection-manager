@@ -1,3 +1,9 @@
+scarpa-connection-manager (1.2.24-20) resolute; urgency=medium
+
+  * Updates to User Guide and Readme
+
+ -- Tomas Larsson <larre.b.larsson@gmail.com>  Fri, 18 Dec 2026 10:00:00 +0100
+
 scarpa-connection-manager (1.2.24-19) resolute; urgency=medium
 
   * Fixes snap-release.yaml issues #3
